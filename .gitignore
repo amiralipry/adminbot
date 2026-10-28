@@ -12,6 +12,7 @@ config.json
 out
 dist
 *.tgz
+*.zip
 
 # Data & Temp files
 data/temp/

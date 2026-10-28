@@ -44,8 +44,8 @@ function isAuthenticated(req: Request): boolean {
 }
 
 export function startWebServer(): void {
-  const host = config.settings.web_host || '127.0.0.1';
-  const port = config.settings.web_port || 5000;
+  const host = process.env.WEB_HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : (config.settings.web_host || '0.0.0.0'));
+  const port = Number(process.env.PORT) || config.settings.web_port || 5000;
 
   Bun.serve({
     port,
