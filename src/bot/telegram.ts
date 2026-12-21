@@ -1,14 +1,16 @@
-import { Bot, InlineKeyboard, InputFile } from 'grammy';
+import { Bot, InlineKeyboard, InputFile, Keyboard, type Context } from 'grammy';
 import { join } from 'path';
-import { existsSync, mkdirSync, statSync, unlinkSync } from 'fs';
+import { existsSync, mkdirSync, readdirSync, statSync, unlinkSync } from 'fs';
 import { config } from '../config';
 import { dispatcher } from '../services/dispatcher';
 import { statsService } from '../services/stats';
 import { dailyReportScheduler } from '../services/scheduler';
 import { geminiService } from '../services/gemini';
 import { postScheduler } from '../services/postScheduler';
+import { retryQueue } from '../services/retryQueue';
+import { baleService } from '../services/bale';
 import { botDb } from '../services/db';
-import type { ChannelProfile, PendingApprovalPost, PlatformResult } from '../types';
+import type { ChannelProfile, DeliveredPromptMessage, PendingApprovalPost, PlatformResult } from '../types';
 
 function escapeHtml(text?: string): string {
   if (!text) return '';
@@ -18,15 +20,41 @@ function escapeHtml(text?: string): string {
     .replace(/>/g, '&gt;');
 }
 
+const SUB_BRAND_CHANNELS = [
+  { key: 'arbiana', title: 'کرم ضدچروک آربیانا', telegramId: '@Arbiyanacream', baleId: '@arbiana' },
+  { key: 'caviar', title: 'خاویار آربیانا', telegramId: '@caviararbiyana', baleId: '@caviararbiyana' },
+  { key: 'sunscreen', title: 'ضدآفتاب سورملینا', telegramId: '@surmelynasunscreen', baleId: '@surmelynasunscreen' },
+  { key: 'foot', title: 'افشانه پا سورملینا', telegramId: '@surmelynafootdeodorant', baleId: '@surmelynafootdeodorant' },
+  { key: 'deodorant', title: 'مام اسپری سورملینا', telegramId: '@surmelynadeodorant', baleId: '@surmelyna' },
+  { key: 'bodycolon', title: 'بادی کلن سورملینا', telegramId: '@surmelynabodycolon', baleId: '@surmelynabodycolon' }
+] as const;
+
+interface SubBrandPending {
+  id: string;
+  mediaType: string;
+  fileId?: string;
+  text?: string;
+  caption?: string;
+  isAlbum?: boolean;
+  albumItems?: { mediaType: string; fileId: string }[];
+  selected: Set<string>;
+  resolved: boolean;
+  deliveredMessages?: DeliveredPromptMessage[];
+  createdAt: number;
+}
+
 export class TelegramBotManager {
   private static instance: TelegramBotManager;
   public bot: Bot | null = null;
   public isRunning = false;
+  private botStartTime = 0;
+  private maintenanceTimer: any = null;
 
   private albumBuffer: Map<string, { messages: any[]; timer: any }> = new Map();
   private pendingUploads: Map<string, { mediaType: string; fileId: string; fileName: string; caption?: string; date: number }> = new Map();
   private pendingSchedule: Map<string, { targetId: string; uploadKey: string; timestamp: number }> = new Map();
   public pendingApprovals: Map<string, PendingApprovalPost> = new Map();
+  private pendingSubBrands: Map<string, SubBrandPending> = new Map();
   private adminEditSessions: Map<number, { approvalId: string; platform: 'all' | 'bale' | 'rubika' | 'eitaa' }> = new Map();
   private pendingChannelWizard: Map<number, {
     step: 'title' | 'telegram_id' | 'bale_id' | 'rubika_id';
@@ -116,45 +144,88 @@ export class TelegramBotManager {
     return this.isAuthorizedAdmin(username);
   }
 
-  private getMainMenuKeyboard(): InlineKeyboard {
-    const pauseText = config.settings.is_paused ? '▶️ فعال‌سازی و ادامه (Resume)' : '⏸️ توقف کامل سیستم (Pause)';
-    const kb = new InlineKeyboard()
-      .text(pauseText, 'cb:toggle_global')
-      .text('📊 تست وضعیت پیام‌رسان‌ها', 'cb:test_conns')
-      .row();
+  private getBottomReplyKeyboard(isRestricted = false): Keyboard {
+    if (isRestricted) {
+      return new Keyboard()
+        .text('⏰ پست‌های زمان‌بندی‌شده من')
+        .text('🌙 راهنمای یاکاشف')
+        .resized()
+        .persistent();
+    }
+    return new Keyboard()
+      .text('🏠 منوی اصلی').text('📢 کانال‌ها').text('📊 گزارش امروز').row()
+      .text('⏰ زمان‌بندی‌ها').text('💬 بات گفتینو').text('⚙️ تنظیمات').row()
+      .text('📡 تست اتصال').text('🤖 هوش مصنوعی').text('📜 لاگ‌ها')
+      .resized()
+      .persistent();
+  }
 
+  private getMainMenuKeyboard(): InlineKeyboard {
+    return new InlineKeyboard()
+      .text('📢 کانال‌ها و زمان‌بندی', 'cb:channels_menu')
+      .text('⚙️ تنظیمات و ابزارها', 'cb:settings_menu')
+      .row()
+      .text('📊 گزارش روزانه', 'cb:daily_report')
+      .text('💬 بات گفتینو', 'cb:goftino_status');
+  }
+
+  private getChannelsMenuKeyboard(): InlineKeyboard {
+    const kb = new InlineKeyboard();
     for (let i = 0; i < config.settings.channels.length; i++) {
       const ch = config.settings.channels[i];
       if (!ch) continue;
-      let icon = '📢';
-      if (ch.id === 'health') icon = '🏥';
-      else if (ch.id === 'food') icon = '🍔';
-      else if (ch.id === 'farayad') icon = '📚';
-      else if (ch.id === 'yakashef') icon = '🌙';
-
-      kb.text(`${icon} ${ch.title}`, `cb:ch:${ch.id}`);
+      const statusDot = ch.is_active ? '🟢' : '🔴';
+      kb.text(`${statusDot} ${ch.title}`, `cb:ch:${ch.id}`);
       if (i % 2 === 1) kb.row();
     }
     if (config.settings.channels.length % 2 !== 0) kb.row();
 
-    kb.text('➕ افزودن کانال جدید', 'cb:add_channel_wizard')
-      .row();
-
-    const approvalText = config.settings.approval_mode_enabled ? '📋 تایید دستی: 🟢 فعال' : '📋 تایید دستی: 🔴 غیرفعال';
-    const adFilterText = config.settings.ad_filter_enabled ? '🛡️ فیلتر تبلیغ: 🟢 فعال' : '🛡️ فیلتر تبلیغ: 🔴 غیرفعال';
-
-    kb.text('📈 گزارش روزانه ۱۹:۰۰', 'cb:daily_report')
-      .text('⏰ پست‌های زمان‌بندی‌شده', 'cb:list_scheduled')
+    kb.text('➕ افزودن کانال', 'cb:add_channel_wizard')
+      .text('⏰ صف زمان‌بندی', 'cb:list_scheduled')
       .row()
-      .text('🤖 تنظیم موتور هوش مصنوعی', 'cb:ai_menu')
+      .text('🔙 بازگشت', 'cb:main_menu');
+    return kb;
+  }
+
+  private renderChannelsMenuHtml(): string {
+    const activeCount = config.settings.channels.filter(c => c.is_active).length;
+    return (
+      `📢 <b>کانال‌ها و زمان‌بندی (${activeCount}/${config.settings.channels.length} فعال)</b>\n\n` +
+      `برای مدیریت، تست ارسال یا فعال/غیرفعال‌سازی روی هر کانال کلیک کنید:`
+    );
+  }
+
+  private getSettingsMenuKeyboard(): InlineKeyboard {
+    const pauseText = config.settings.is_paused ? '▶️ ادامه سیستم (Resume)' : '⏸️ توقف سیستم (Pause)';
+    const approvalText = config.settings.approval_mode_enabled ? '📋 تایید دستی: 🟢' : '📋 تایید دستی: 🔴';
+    const adFilterText = config.settings.ad_filter_enabled ? '🛡️ فیلتر تبلیغ: 🟢' : '🛡️ فیلتر تبلیغ: 🔴';
+
+    return new InlineKeyboard()
+      .text(pauseText, 'cb:toggle_global')
       .row()
       .text(approvalText, 'cb:toggle_approval')
       .text(adFilterText, 'cb:toggle_adfilter')
       .row()
-      .text('📜 مشاهده آخرین لاگ‌ها', 'cb:logs')
-      .text('🔄 تازه‌سازی وضعیت', 'cb:main_menu');
+      .text('🤖 هوش مصنوعی', 'cb:ai_menu')
+      .text('📡 تست اتصال', 'cb:test_conns')
+      .row()
+      .text('📜 آخرین لاگ‌ها', 'cb:logs')
+      .text('🔄 تازه‌سازی', 'cb:main_menu')
+      .row()
+      .text('🔙 بازگشت', 'cb:main_menu');
+  }
 
-    return kb;
+  private renderSettingsMenuHtml(): string {
+    const sys = config.settings.is_paused ? '🔴 متوقف (Paused)' : '🟢 فعال';
+    const appr = config.settings.approval_mode_enabled ? '🟢 فعال' : '🔴 غیرفعال';
+    const ad = config.settings.ad_filter_enabled ? '🟢 فعال' : '🔴 غیرفعال';
+    return (
+      `⚙️ <b>تنظیمات سیستم بازنشر</b>\n\n` +
+      `▫️ وضعیت کلی: <b>${sys}</b>\n` +
+      `▫️ تایید دستی قبل از ارسال: <b>${appr}</b>\n` +
+      `▫️ فیلتر هوشمند تبلیغات: <b>${ad}</b>\n\n` +
+      `👇 از دکمه‌های زیر برای تغییر وضعیت استفاده کنید:`
+    );
   }
 
   private getAiSettingsKeyboard(): InlineKeyboard {
@@ -278,6 +349,7 @@ export class TelegramBotManager {
     mediaType: string;
     source: string;
     attempts: number;
+    retryJobId?: number;
   }): Promise<void> {
     if (!this.bot) return;
 
@@ -294,14 +366,9 @@ export class TelegramBotManager {
     } catch {}
 
     const alertText = (
-      `🚨 <b>هشدار خطای بازنشر به ${platformFa}!</b>\n\n` +
-      `📢 <b>کانال:</b> <b>${info.channel.title}</b> (<code>${info.channel.telegram_id}</code>)\n` +
-      `📦 <b>نوع محتوا:</b> ${mediaFa}\n` +
-      `🔄 <b>وضعیت ارسال:</b> ${info.attempts} بار تلاش خودکار ناموفق بود.\n` +
-      `⏰ <b>زمان وقوع:</b> ساعت ${timeStr}\n\n` +
-      `❌ <b>علت خطا:</b>\n` +
-      `<code>${info.error.slice(0, 300)}</code>\n\n` +
-      `💡 <i>پیشنهاد: لطفاً اتصال سرور، انقضای توکن یا محدودیت حجم فایل را بررسی نمایید.</i>`
+      `⚠️ <b>عدم ارسال به ${platformFa}</b>\n` +
+      `📢 <b>${info.channel.title}</b> (${mediaFa} • ${timeStr})\n` +
+      `💬 <code>${info.error.slice(0, 180)}</code>`
     );
 
     const targetChatIds = new Set<string | number>();
@@ -312,10 +379,17 @@ export class TelegramBotManager {
       targetChatIds.add(config.settings.report_group_id);
     }
 
+    const kb = info.retryJobId
+      ? new InlineKeyboard().text('🔄 تلاش مجدد', `cb:retry_job:${info.retryJobId}`)
+      : undefined;
+
     // Failure alerts are sent to admins and to the report group
     for (const chatId of targetChatIds) {
       try {
-        const sentMsg = await this.bot.api.sendMessage(chatId, alertText, { parse_mode: 'HTML' });
+        const sentMsg = await this.bot.api.sendMessage(chatId, alertText, {
+          parse_mode: 'HTML',
+          ...(kb ? { reply_markup: kb } : {})
+        });
         if (String(chatId) === String(config.settings.report_group_id)) {
           this.scheduleAutoDeleteMessage(chatId, sentMsg.message_id, 10 * 60 * 1000);
         }
@@ -432,6 +506,7 @@ export class TelegramBotManager {
 
     let filePath: string | undefined;
     let fileName: string | undefined;
+    let downloadErrorMsg: string | undefined;
 
     // Stream download immediately to data/temp to avoid holding in RAM
     if (fileId) {
@@ -439,8 +514,14 @@ export class TelegramBotManager {
         const dl = await this.downloadTelegramFileStream(fileId);
         filePath = dl.filePath;
         fileName = dl.fileName;
-      } catch (dlErr) {
+      } catch (dlErr: any) {
         console.error('[Telegram] Error downloading stream for approval:', dlErr);
+        const errText = dlErr?.message || String(dlErr);
+        if (errText.includes('file is too big')) {
+          downloadErrorMsg = '⚠️ <b>هشدار حجم فایل:</b> این فایل بالای ۲۰ مگابایت است و Bot API رسمی تلگرام اجازه دانلود آن را نمی‌دهد (برای ارسال، از پنل وب استفاده کنید).';
+        } else {
+          downloadErrorMsg = `⚠️ <b>خطا در دانلود فایل از تلگرام:</b> ${escapeHtml(errText.slice(0, 120))}`;
+        }
       }
     }
 
@@ -475,6 +556,7 @@ export class TelegramBotManager {
       `📦 <b>نوع محتوا:</b> ${mediaFa}\n\n` +
       `📝 <b>پیش‌نمایش محتوا:</b>\n` +
       `<i>${contentPreview}</i>\n\n` +
+      (downloadErrorMsg ? `${downloadErrorMsg}\n\n` : '') +
       `👇 لطفاً بررسی کرده و از دکمه‌های زیر برای تایید، ویرایش یا بهینه‌سازی استفاده کنید:`
     );
 
@@ -487,44 +569,44 @@ export class TelegramBotManager {
     }
 
     let deliveredCount = 0;
+    const deliveredMessages: DeliveredPromptMessage[] = [];
+    const isMediaPrompt = Boolean(fileId && mediaType && mediaType !== 'text');
     for (const chatId of targetChatIds) {
       try {
-        const sentMsg = await this.bot.api.sendMessage(chatId, promptText, {
-          parse_mode: 'HTML',
-          reply_markup: kb
-        });
+        const sentMsg = await this.sendMediaOrTextPrompt(chatId, promptText, kb, mediaType, fileId);
         deliveredCount++;
+        const sentIsMedia = Boolean(sentMsg?.photo || sentMsg?.video || sentMsg?.animation || sentMsg?.document || sentMsg?.audio || sentMsg?.voice || isMediaPrompt);
+        if (sentMsg?.message_id) {
+          deliveredMessages.push({ chatId, messageId: sentMsg.message_id, isMedia: sentIsMedia });
+        }
         // If sent to the report group (or any group), auto-delete after 5 minutes (300,000 ms)
         if (String(chatId) === String(config.settings.report_group_id)) {
           this.scheduleAutoDeleteMessage(chatId, sentMsg.message_id, 5 * 60 * 1000);
         }
       } catch (err) {
-        try {
-          const sentMsg = await this.bot.api.sendMessage(chatId, promptText.replace(/<[^>]*>/g, ''), {
-            reply_markup: kb
-          });
-          deliveredCount++;
-          if (String(chatId) === String(config.settings.report_group_id)) {
-            this.scheduleAutoDeleteMessage(chatId, sentMsg.message_id, 5 * 60 * 1000);
-          }
-        } catch (innerErr) {
-          console.error(`[Telegram] Failed to send approval request to ${chatId}:`, err);
-        }
+        console.error(`[Telegram] Failed to send approval request to ${chatId}:`, err);
       }
     }
 
     if (deliveredCount === 0 && config.settings.report_group_id) {
       try {
-        const sentMsg = await this.bot.api.sendMessage(config.settings.report_group_id, promptText, {
-          parse_mode: 'HTML',
-          reply_markup: kb
-        });
+        const sentMsg = await this.sendMediaOrTextPrompt(config.settings.report_group_id, promptText, kb, mediaType, fileId);
         deliveredCount++;
+        const sentIsMedia = Boolean(sentMsg?.photo || sentMsg?.video || sentMsg?.animation || sentMsg?.document || sentMsg?.audio || sentMsg?.voice || isMediaPrompt);
+        if (sentMsg?.message_id) {
+          deliveredMessages.push({ chatId: config.settings.report_group_id, messageId: sentMsg.message_id, isMedia: sentIsMedia });
+        }
         this.scheduleAutoDeleteMessage(config.settings.report_group_id, sentMsg.message_id, 5 * 60 * 1000);
         console.log(`[Telegram] Delivered approval card to report group (${config.settings.report_group_id}) as fallback.`);
       } catch (grpErr) {
         console.error('[Telegram] Failed to send fallback approval to report group:', grpErr);
       }
+    }
+
+    if (deliveredMessages.length > 0) {
+      approvalPost.deliveredMessages = deliveredMessages;
+      this.pendingApprovals.set(approvalId, approvalPost);
+      botDb.savePendingApproval(approvalPost);
     }
 
     if (deliveredCount === 0) {
@@ -600,6 +682,7 @@ export class TelegramBotManager {
     }
 
     let deliveredCount = 0;
+    const deliveredMessages: DeliveredPromptMessage[] = [];
     for (const chatId of targetChatIds) {
       try {
         const sentMsg = await this.bot.api.sendMessage(chatId, promptText, {
@@ -607,6 +690,9 @@ export class TelegramBotManager {
           reply_markup: kb
         });
         deliveredCount++;
+        if (sentMsg?.message_id) {
+          deliveredMessages.push({ chatId, messageId: sentMsg.message_id, isMedia: false });
+        }
         // If sent to the report group (or any group), auto-delete after 5 minutes (300,000 ms)
         if (String(chatId) === String(config.settings.report_group_id)) {
           this.scheduleAutoDeleteMessage(chatId, sentMsg.message_id, 5 * 60 * 1000);
@@ -617,6 +703,9 @@ export class TelegramBotManager {
             reply_markup: kb
           });
           deliveredCount++;
+          if (sentMsg?.message_id) {
+            deliveredMessages.push({ chatId, messageId: sentMsg.message_id, isMedia: false });
+          }
           if (String(chatId) === String(config.settings.report_group_id)) {
             this.scheduleAutoDeleteMessage(chatId, sentMsg.message_id, 5 * 60 * 1000);
           }
@@ -633,6 +722,9 @@ export class TelegramBotManager {
           reply_markup: kb
         });
         deliveredCount++;
+        if (sentMsg?.message_id) {
+          deliveredMessages.push({ chatId: config.settings.report_group_id, messageId: sentMsg.message_id, isMedia: false });
+        }
         this.scheduleAutoDeleteMessage(config.settings.report_group_id, sentMsg.message_id, 5 * 60 * 1000);
         console.log(`[Telegram] Delivered album approval card to report group (${config.settings.report_group_id}) as fallback.`);
       } catch (grpErr) {
@@ -655,27 +747,41 @@ export class TelegramBotManager {
 
   public async downloadTelegramFileStream(fileId: string): Promise<{ filePath: string; fileName: string; fileSize: number }> {
     if (!this.bot) throw new Error('Bot not initialized');
-    const file = await this.bot.api.getFile(fileId);
-    if (!file.file_path) throw new Error('File path not found');
+    let lastErr: any;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        const file = await this.bot.api.getFile(fileId);
+        if (!file.file_path) throw new Error('File path not found');
 
-    const token = config.settings.telegram_bot_token.trim();
-    const downloadUrl = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
-    const rawFileName = file.file_path.split('/').pop() || `file_${Date.now()}`;
-    const tempDir = join(process.cwd(), 'data', 'temp');
-    if (!existsSync(tempDir)) {
-      mkdirSync(tempDir, { recursive: true });
+        const token = config.settings.telegram_bot_token.trim();
+        const downloadUrl = `https://api.telegram.org/file/bot${token}/${file.file_path}`;
+        const rawFileName = file.file_path.split('/').pop() || `file_${Date.now()}`;
+        const tempDir = join(process.cwd(), 'data', 'temp');
+        if (!existsSync(tempDir)) {
+          mkdirSync(tempDir, { recursive: true });
+        }
+        const cleanFileName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
+        const targetPath = join(tempDir, `dl_${Date.now()}_${cleanFileName}`);
+
+        const res = await fetch(downloadUrl, { signal: AbortSignal.timeout(30000) });
+        if (!res.ok) {
+          throw new Error(`خطا در دانلود فایل تلگرام: ${res.status}`);
+        }
+
+        const arrayBuf = await res.arrayBuffer();
+        await Bun.write(targetPath, arrayBuf);
+        return { filePath: targetPath, fileName: rawFileName, fileSize: arrayBuf.byteLength };
+      } catch (err: any) {
+        lastErr = err;
+        const msg = err?.message || String(err);
+        if (msg.includes('file is too big') || attempt === 3) {
+          throw err;
+        }
+        console.warn(`[Telegram] downloadTelegramFileStream attempt ${attempt}/3 failed (${msg}), retrying in 2s...`);
+        await new Promise(r => setTimeout(r, 2000));
+      }
     }
-    const cleanFileName = rawFileName.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const targetPath = join(tempDir, `dl_${Date.now()}_${cleanFileName}`);
-
-    const res = await fetch(downloadUrl);
-    if (!res.ok) {
-      throw new Error(`خطا در دانلود فایل تلگرام: ${res.status}`);
-    }
-
-    const arrayBuf = await res.arrayBuffer();
-    await Bun.write(targetPath, arrayBuf);
-    return { filePath: targetPath, fileName: rawFileName, fileSize: arrayBuf.byteLength };
+    throw lastErr;
   }
 
   private async downloadTelegramFile(fileId: string): Promise<{ data: ArrayBuffer; fileName: string }> {
@@ -741,6 +847,17 @@ export class TelegramBotManager {
 
     if (items.length === 0) return;
 
+    // Trigger PV sub-brand forward prompt for Sikaap Health posts
+    if (channel.id === 'health') {
+      const albumFileItems = items.map(it => ({ mediaType: it.mediaType, fileId: it.fileId }));
+      this.promptSubBrandForward({
+        mediaType: 'album',
+        caption: commonCaption,
+        isAlbum: true,
+        albumItems: albumFileItems
+      }).catch(err => console.error('[SubBrand] Error sending album PV prompt:', err));
+    }
+
     if (config.settings.approval_mode_enabled) {
       await this.requestApprovalForAlbum({
         channel,
@@ -795,6 +912,16 @@ export class TelegramBotManager {
       mediaType,
       postId
     });
+
+    // Trigger PV sub-brand forward prompt for Sikaap Health posts
+    if (channel.id === 'health') {
+      this.promptSubBrandForward({
+        mediaType,
+        fileId,
+        text: msg.text,
+        caption: msg.caption
+      }).catch(err => console.error('[SubBrand] Error sending PV prompt:', err));
+    }
 
     // Check if Approval Mode is enabled
     if (config.settings.approval_mode_enabled) {
@@ -859,7 +986,11 @@ export class TelegramBotManager {
       return;
     }
 
-    this.bot = new Bot(token);
+    this.bot = new Bot(token, {
+      client: {
+        timeoutSeconds: 20,
+      },
+    });
 
     // Connect failure alert listener to dispatcher
     dispatcher.onPlatformFailure = (info) => {
@@ -895,9 +1026,16 @@ export class TelegramBotManager {
     }
 
     // ================= Channel Post Listener =================
-    this.bot.on(['channel_post', 'edited_channel_post'], async (ctx) => {
-      const post = ctx.channelPost || ctx.editedChannelPost;
+    // Only listen to new channel_post events (not edited_channel_post) so editing old posts never re-triggers approval/broadcast.
+    this.bot.on('channel_post', async (ctx) => {
+      const post = ctx.channelPost;
       if (!post) return;
+
+      // Safety guard: ignore posts created significantly before the bot started
+      if (this.botStartTime > 0 && post.date && post.date * 1000 < this.botStartTime - 60_000) {
+        console.log(`[Telegram] Skipping old channel_post (postId=${post.message_id}, postDate=${post.date})`);
+        return;
+      }
 
       const chatIdStr = String(post.chat.id);
       const chatHandle = post.chat.username ? `@${post.chat.username}` : '';
@@ -1107,6 +1245,11 @@ export class TelegramBotManager {
           .text('⏰ پست‌های زمان‌بندی‌شده من', 'cb:list_scheduled');
 
         try {
+          if (ctx.chat.type === 'private') {
+            await ctx.reply('⌨️ منوی دسترسی سریع پایین صفحه فعال شد.', {
+              reply_markup: this.getBottomReplyKeyboard(true)
+            });
+          }
           await ctx.reply(
             `سلام <b>${userName}</b> عزیز خوش آمدید! 🌸\n\n` +
             `شما دسترسی محتواگذاری برای کانال <b>یاکاشف الکرب</b> را دارید.\n\n` +
@@ -1123,6 +1266,11 @@ export class TelegramBotManager {
       }
 
       try {
+        if (ctx.chat.type === 'private') {
+          await ctx.reply('⌨️ منوی سریع پایین صفحه فعال شد.', {
+            reply_markup: this.getBottomReplyKeyboard(false)
+          });
+        }
         await ctx.reply(this.renderMainMenuHtml(userName), {
           parse_mode: 'HTML',
           reply_markup: this.getMainMenuKeyboard()
@@ -1131,6 +1279,18 @@ export class TelegramBotManager {
       } catch (err: any) {
         console.error('[Telegram CMD] Error sending main menu:', err);
       }
+    });
+
+    // ================= Goftino Bot Status Command (/goftino) =================
+    this.bot.command(['goftino', 'goftino_status'], async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.reply('⛔ شما دسترسی ادمین ندارید.');
+      }
+      const cleanUser = (ctx.from?.username || '').toLowerCase().replace(/^@/, '');
+      if (this.isRestrictedAdmin(cleanUser)) {
+        return ctx.reply('⛔ دسترسی به این بخش ندارید.');
+      }
+      await this.sendGoftinoStatus(ctx, false);
     });
 
     // ================= Scheduled Posts Command (/scheduled, /schedule) =================
@@ -1542,6 +1702,85 @@ export class TelegramBotManager {
       // Skip slash commands (handled by bot.command)
       if (text.startsWith('/')) {
         return next();
+      }
+
+      // Handle persistent bottom reply keyboard buttons in private chat
+      if (ctx.chat.type === 'private' && this.isAuthorizedAdmin(ctx.from)) {
+        const cleanU = (ctx.from?.username || '').toLowerCase().replace(/^@/, '');
+        const isRestr = this.isRestrictedAdmin(cleanU);
+        const uName = ctx.from?.first_name || 'ادمین';
+
+        if (!isRestr) {
+          if (text === '🏠 منوی اصلی') {
+            await ctx.reply(this.renderMainMenuHtml(uName), { parse_mode: 'HTML', reply_markup: this.getMainMenuKeyboard() });
+            return;
+          }
+          if (text === '📢 کانال‌ها') {
+            await ctx.reply(this.renderChannelsMenuHtml(), { parse_mode: 'HTML', reply_markup: this.getChannelsMenuKeyboard() });
+            return;
+          }
+          if (text === '⚙️ تنظیمات') {
+            await ctx.reply(this.renderSettingsMenuHtml(), { parse_mode: 'HTML', reply_markup: this.getSettingsMenuKeyboard() });
+            return;
+          }
+          if (text === '📊 گزارش امروز') {
+            await ctx.reply(this.renderDailyReportHtml(), { parse_mode: 'HTML', reply_markup: this.getDailyReportKeyboard() });
+            return;
+          }
+          if (text === '⏰ زمان‌بندی‌ها') {
+            await this.showScheduledPostsList(ctx, false);
+            return;
+          }
+          if (text === '🤖 هوش مصنوعی') {
+            await ctx.reply(this.renderAiSettingsHtml(), { parse_mode: 'HTML', reply_markup: this.getAiSettingsKeyboard() });
+            return;
+          }
+          if (text === '💬 بات گفتینو') {
+            const waitMsg = await ctx.reply('🔄 در حال بررسی وضعیت بات گفتینو...');
+            const msg = await this.getGoftinoStatusText();
+            await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, msg, {
+              parse_mode: 'HTML',
+              reply_markup: new InlineKeyboard().text('🔄 بررسی مجدد', 'cb:goftino_status').text('🔙 منوی اصلی', 'cb:main_menu')
+            }).catch(() => {});
+            return;
+          }
+          if (text === '📡 تست اتصال') {
+            const waitMsg = await ctx.reply('🔄 در حال بررسی اتصال پیام‌رسان‌ها...');
+            const res = await dispatcher.testAllConnections();
+            const bStatus = res.bale.success ? `🟢 متصل (${res.bale.message_id})` : `🔴 خطا: ${res.bale.error}`;
+            const rStatus = res.rubika.success ? `🟢 متصل (${res.rubika.message_id})` : `🔴 خطا: ${res.rubika.error}`;
+            const eStatus = res.eitaa.success ? `🟢 متصل (${res.eitaa.message_id})` : `🔴 خطا: ${res.eitaa.error}`;
+            const msg = `📊 <b>نتیجه تست بلادرنگ پیام‌رسان‌ها:</b>\n\n🍃 <b>بله:</b> ${bStatus}\n🟣 <b>روبیکا:</b> ${rStatus}\n🟠 <b>ایتا:</b> ${eStatus}`;
+            await ctx.api.editMessageText(ctx.chat.id, waitMsg.message_id, msg, { parse_mode: 'HTML', reply_markup: this.getMainMenuKeyboard() }).catch(() => {});
+            return;
+          }
+          if (text === '📜 لاگ‌ها') {
+            const history = dispatcher.getRecentHistory(5);
+            let msg = '📜 <b>آخرین پیام‌های بازنشر شده:</b>\n\n';
+            if (history.length === 0) msg += 'هنوز پیامی بازنشر نشده است.\n';
+            else {
+              for (const item of history) {
+                const b = item.results.bale?.success ? '✅' : '❌';
+                const r = item.results.rubika?.success ? '✅' : '❌';
+                msg += `⏰ ${item.timestamp}\n📢 <b>${item.channel_name}</b>\n💬 ${item.content_preview}\nنتیجه: بله: ${b} | روبیکا: ${r}\n────────────────\n`;
+              }
+            }
+            await ctx.reply(msg, { parse_mode: 'HTML', reply_markup: new InlineKeyboard().text('🔙 منوی اصلی', 'cb:main_menu') });
+            return;
+          }
+        } else {
+          if (text === '⏰ پست‌های زمان‌بندی‌شده من') {
+            await this.showScheduledPostsList(ctx, false);
+            return;
+          }
+          if (text === '🌙 راهنمای یاکاشف') {
+            await ctx.reply(
+              `🌙 <b>راهنمای ارسال محتوا به یاکاشف الکرب</b>\n\nکافیست عکس، ویدیو، فایل یا متن را مستقیماً در همین چت بفرستید و سپس گزینه <b>ارسال فوری</b> یا <b>زمان‌بندی</b> را انتخاب کنید.`,
+              { parse_mode: 'HTML' }
+            );
+            return;
+          }
+        }
       }
 
       const botUsername = (ctx.me?.username || 'bot').toLowerCase().replace(/^@/, '');
@@ -2168,6 +2407,32 @@ export class TelegramBotManager {
       await ctx.answerCallbackQuery();
     });
 
+    this.bot.callbackQuery('cb:channels_menu', async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' });
+      }
+      try {
+        await ctx.editMessageText(this.renderChannelsMenuHtml(), {
+          parse_mode: 'HTML',
+          reply_markup: this.getChannelsMenuKeyboard()
+        });
+      } catch {}
+      await ctx.answerCallbackQuery();
+    });
+
+    this.bot.callbackQuery('cb:settings_menu', async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' });
+      }
+      try {
+        await ctx.editMessageText(this.renderSettingsMenuHtml(), {
+          parse_mode: 'HTML',
+          reply_markup: this.getSettingsMenuKeyboard()
+        });
+      } catch {}
+      await ctx.answerCallbackQuery();
+    });
+
     // AI Provider Menu Callbacks
     this.bot.callbackQuery('cb:ai_menu', async (ctx) => {
       if (!this.isAuthorizedAdmin(ctx.from)) {
@@ -2212,11 +2477,10 @@ export class TelegramBotManager {
       const stateText = isPaused ? '🔴 سیستم متوقف شد (Pause)' : '🟢 سیستم فعال شد (Resume)';
       await ctx.answerCallbackQuery({ text: stateText, show_alert: true });
 
-      const userName = ctx.from?.first_name || 'ادمین';
       try {
-        await ctx.editMessageText(this.renderMainMenuHtml(userName), {
+        await ctx.editMessageText(this.renderSettingsMenuHtml(), {
           parse_mode: 'HTML',
-          reply_markup: this.getMainMenuKeyboard()
+          reply_markup: this.getSettingsMenuKeyboard()
         });
       } catch {}
     });
@@ -2228,11 +2492,10 @@ export class TelegramBotManager {
       const enabled = config.toggleApprovalMode();
       const txt = enabled ? '🟢 حالت تایید دستی فعال شد (پست‌ها پیش از ارسال به پیام‌رسان‌ها منتظر تایید می‌مانند)' : '🔴 حالت تایید دستی غیرفعال شد (ارسال آنی)';
       await ctx.answerCallbackQuery({ text: txt, show_alert: true });
-      const userName = ctx.from?.first_name || 'ادمین';
       try {
-        await ctx.editMessageText(this.renderMainMenuHtml(userName), {
+        await ctx.editMessageText(this.renderSettingsMenuHtml(), {
           parse_mode: 'HTML',
-          reply_markup: this.getMainMenuKeyboard()
+          reply_markup: this.getSettingsMenuKeyboard()
         });
       } catch {}
     });
@@ -2244,11 +2507,10 @@ export class TelegramBotManager {
       const enabled = config.toggleAdFilter();
       const txt = enabled ? '🟢 فیلتر تبلیغات و کلمات ناخواسته فعال شد' : '🔴 فیلتر تبلیغات غیرفعال شد';
       await ctx.answerCallbackQuery({ text: txt, show_alert: true });
-      const userName = ctx.from?.first_name || 'ادمین';
       try {
-        await ctx.editMessageText(this.renderMainMenuHtml(userName), {
+        await ctx.editMessageText(this.renderSettingsMenuHtml(), {
           parse_mode: 'HTML',
-          reply_markup: this.getMainMenuKeyboard()
+          reply_markup: this.getSettingsMenuKeyboard()
         });
       } catch {}
     });
@@ -2268,76 +2530,112 @@ export class TelegramBotManager {
         });
       }
 
-      await ctx.answerCallbackQuery({ text: '⏳ تایید شد. در حال ارسال به پیام‌رسان‌ها...' });
+      const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      console.log(`[Telegram Approval] APPROVED by ${adminName} (${ctx.from?.id}) for approvalId=${approvalId} (channel=${pending.channelTitle}, postId=${pending.postId})`);
+
+      const channel = pending.channel || config.settings.channels.find(c => c.id === pending.channelId);
+      if (!channel) {
+        return ctx.answerCallbackQuery({ text: 'کانال مقصد یافت نشد یا حذف شده است.', show_alert: true }).catch(() => {});
+      }
+
+      // Immediately acknowledge and release grammY polling loop so other buttons/updates never freeze
+      await ctx.answerCallbackQuery({ text: '⏳ تایید شد. در حال ارسال به پیام‌رسان‌ها...' }).catch(() => {});
       this.pendingApprovals.delete(approvalId);
       botDb.updatePendingApprovalStatus(approvalId, 'approved');
+      await this.syncAllPromptCopies(
+        ctx,
+        pending.deliveredMessages,
+        `⏳ <b>تایید شده توسط ${adminName}</b>\n📢 <b>کانال:</b> ${channel.title}\n<i>در حال ارسال به پیام‌رسان‌ها...</i>`
+      );
 
-      try {
-        const channel = pending.channel || config.settings.channels.find(c => c.id === pending.channelId);
-        if (!channel) {
-          return ctx.answerCallbackQuery({ text: 'کانال مقصد یافت نشد یا حذف شده است.', show_alert: true });
-        }
-
-        let bSuccess = false;
-        let rSuccess = false;
-        let eSuccess = false;
-
-        if (pending.isAlbum && pending.albumItems) {
-          const res = await dispatcher.broadcastAlbumForChannel({
-            channel,
-            items: pending.albumItems,
-            caption: pending.caption || '',
-            perPlatformCaptions: pending.perPlatformCaptions,
-            source: pending.source,
-            postId: pending.postId
-          });
-          bSuccess = Boolean(res.bale?.success);
-          rSuccess = Boolean(res.rubika?.success);
-          eSuccess = Boolean(res.eitaa?.success);
-        } else {
-          const res = await dispatcher.broadcastForChannel({
-            channel,
-            mediaType: pending.mediaType,
-            filePath: pending.filePath,
-            fileName: pending.fileName,
-            rawText: pending.text,
-            caption: pending.caption,
-            perPlatformCaptions: pending.perPlatformCaptions,
-            source: pending.source,
-            postId: pending.postId
-          });
-          bSuccess = Boolean(res.bale?.success);
-          rSuccess = Boolean(res.rubika?.success);
-          eSuccess = Boolean(res.eitaa?.success);
-        }
-
-        const bIcon = bSuccess ? '✅ بله' : '❌ بله';
-        const rIcon = rSuccess ? '✅ روبیکا' : '❌ روبیکا';
-        const eIcon = eSuccess ? '✅ ایتا' : '⚪ ایتا';
-        const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
-
-        const confirmationMsg = (
-          `✅ <b>پست با موفقیت تایید و به مقاصد ارسال شد!</b>\n\n` +
-          `📢 <b>کانال:</b> ${channel.title}\n` +
-          `👤 <b>تاییدکننده:</b> ${adminName}\n` +
-          `📊 <b>نتیجه ارسال:</b> ${bIcon} | ${rIcon} | ${eIcon}`
-        );
-
+      void (async () => {
         try {
-          await ctx.editMessageText(confirmationMsg, { parse_mode: 'HTML' });
+          if (!pending.isAlbum && pending.fileId && (!pending.filePath || !existsSync(pending.filePath))) {
+            try {
+              const dl = await this.downloadTelegramFileStream(pending.fileId);
+              pending.filePath = dl.filePath;
+              pending.fileName = dl.fileName;
+            } catch (dlErr: any) {
+              const errText = dlErr?.message || String(dlErr);
+              const isTooBig = errText.includes('file is too big');
+              if (isTooBig) {
+                await this.syncAllPromptCopies(
+                  ctx,
+                  pending.deliveredMessages,
+                  `❌ <b>ارسال پست ${pending.channelTitle} متوقف شد</b>\n\n` +
+                  `فایل مدیا بالای ۲۰ مگابایت است و Bot API رسمی تلگرام اجازه دانلود آن را نمی‌دهد.\n` +
+                  `💡 لطفاً این فایل را مستقیماً از پنل وب ارسال کنید.`
+                );
+              } else {
+                this.pendingApprovals.set(approvalId, pending);
+                botDb.savePendingApproval(pending);
+                await this.syncAllPromptCopies(
+                  ctx,
+                  pending.deliveredMessages,
+                  `⚠️ <b>خطای موقت شبکه در دریافت فایل از تلگرام</b>\n📢 <b>کانال:</b> ${pending.channelTitle}\n💬 <code>${escapeHtml(errText.slice(0, 140))}</code>`,
+                  this.getApprovalKeyboard(approvalId)
+                );
+              }
+              return;
+            }
+          }
+
+          let bSuccess = false;
+          let rSuccess = false;
+          let eSuccess = false;
+
+          if (pending.isAlbum && pending.albumItems) {
+            const res = await dispatcher.broadcastAlbumForChannel({
+              channel,
+              items: pending.albumItems,
+              caption: pending.caption || '',
+              perPlatformCaptions: pending.perPlatformCaptions,
+              source: pending.source,
+              postId: pending.postId
+            });
+            bSuccess = Boolean(res.bale?.success);
+            rSuccess = Boolean(res.rubika?.success);
+            eSuccess = Boolean(res.eitaa?.success);
+          } else {
+            const res = await dispatcher.broadcastForChannel({
+              channel,
+              mediaType: pending.mediaType,
+              filePath: pending.filePath,
+              fileName: pending.fileName,
+              rawText: pending.text,
+              caption: pending.caption,
+              perPlatformCaptions: pending.perPlatformCaptions,
+              source: pending.source,
+              postId: pending.postId
+            });
+            bSuccess = Boolean(res.bale?.success);
+            rSuccess = Boolean(res.rubika?.success);
+            eSuccess = Boolean(res.eitaa?.success);
+          }
+
+          const bIcon = bSuccess ? '✅ بله' : '❌ بله';
+          const rIcon = rSuccess ? '✅ روبیکا' : '❌ روبیکا';
+          const eIcon = eSuccess ? '✅ ایتا' : '⚪ ایتا';
+
+          const confirmationMsg = (
+            `✅ <b>پست با موفقیت تایید و به مقاصد ارسال شد!</b>\n\n` +
+            `📢 <b>کانال:</b> ${channel.title}\n` +
+            `👤 <b>تاییدکننده:</b> ${adminName}\n` +
+            `📊 <b>نتیجه ارسال:</b> ${bIcon} | ${rIcon} | ${eIcon}`
+          );
+
+          await this.syncAllPromptCopies(ctx, pending.deliveredMessages, confirmationMsg);
           if (ctx.chat?.id && String(ctx.chat.id) === String(config.settings.report_group_id)) {
             const msgId = ctx.callbackQuery?.message?.message_id;
             if (msgId) {
               this.scheduleAutoDeleteMessage(ctx.chat.id, msgId, 10 * 60 * 1000);
             }
           }
-        } catch {}
-      } catch (err: any) {
-        console.error('[Telegram] Error dispatching approved post:', err);
-        try {
-          await ctx.editMessageText(`❌ خطا در بازنشر پست تایید شده:\n${err.message || String(err)}`);
-        } catch {}
-      }
+        } catch (err: any) {
+          console.error('[Telegram] Error dispatching approved post:', err);
+          await this.syncAllPromptCopies(ctx, pending.deliveredMessages, `❌ خطا در بازنشر پست تایید شده:\n${err.message || String(err)}`);
+        }
+      })();
     });
 
     this.bot.callbackQuery(/^cb:appr_no:(.+)$/, async (ctx) => {
@@ -2353,17 +2651,18 @@ export class TelegramBotManager {
         try { unlinkSync(pending.filePath); } catch {}
       }
 
-      await ctx.answerCallbackQuery({ text: '❌ ارسال این پست لغو گردید.' });
       const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      console.log(`[Telegram Approval] CANCELLED by ${adminName} (${ctx.from?.id}) for approvalId=${approvalId} (channel=${pending?.channelTitle || 'unknown'}, postId=${pending?.postId || 'unknown'})`);
 
-      try {
-        const title = pending?.channel?.title || 'کانال';
-        await ctx.editMessageText(
-          `❌ <b>ارسال پست ${title} توسط ${adminName} لغو شد.</b>\n` +
-          `این پست به هیچ‌کدام از پیام‌رسان‌ها فوروارد نخواهد شد.`,
-          { parse_mode: 'HTML' }
-        );
-      } catch {}
+      await ctx.answerCallbackQuery({ text: '❌ ارسال این پست لغو گردید.' });
+
+      const title = pending?.channel?.title || 'کانال';
+      await this.syncAllPromptCopies(
+        ctx,
+        pending?.deliveredMessages,
+        `❌ <b>ارسال پست ${title} توسط ${adminName} لغو شد.</b>\n` +
+        `این پست به هیچ‌کدام از پیام‌رسان‌ها فوروارد نخواهد شد.`
+      );
     });
 
     this.bot.callbackQuery(/^cb:appr_edit:(.+)$/, async (ctx) => {
@@ -2384,13 +2683,12 @@ export class TelegramBotManager {
         .row()
         .text('🔙 بازگشت', `cb:appr_back:${approvalId}`);
 
-      try {
-        await ctx.editMessageText(
-          `✏️ <b>انتخاب پلتفرم برای ویرایش متن:</b>\n\n` +
-          `می‌توانید متن را به طور سراسری یا به صورت تفکیک‌شده برای هر شبکه اجتماعی شخصی‌سازی کنید:`,
-          { parse_mode: 'HTML', reply_markup: editKb }
-        );
-      } catch {}
+      await this.editPromptMessage(
+        ctx,
+        `✏️ <b>انتخاب پلتفرم برای ویرایش متن:</b>\n\n` +
+        `می‌توانید متن را به طور سراسری یا به صورت تفکیک‌شده برای هر شبکه اجتماعی شخصی‌سازی کنید:`,
+        editKb
+      );
     });
 
     this.bot.callbackQuery(/^cb:appr_set_edit:(.+):(.+)$/, async (ctx) => {
@@ -2452,11 +2750,12 @@ export class TelegramBotManager {
           .row()
           .text('🔙 بازگشت بدون تغییر', `cb:appr_back:${approvalId}`);
 
-        await ctx.editMessageText(
+        await this.editPromptMessage(
+          ctx,
           `✨ <b>پیشنهاد بهینه‌سازی شده توسط هوش مصنوعی:</b>\n\n` +
           `<i>${enhanced.slice(0, 600)}</i>\n\n` +
           `👇 آیا مایلید این متن جایگزین متن قبلی شود؟`,
-          { parse_mode: 'HTML', reply_markup: aiKb }
+          aiKb
         );
       } catch (err: any) {
         console.error('[Telegram] AI optimization error:', err);
@@ -2485,15 +2784,14 @@ export class TelegramBotManager {
       await ctx.answerCallbackQuery({ text: '✅ متن بهینه‌شده اعمال گردید!' });
 
       const contentPreview = pending.caption.slice(0, 300);
-      try {
-        await ctx.editMessageText(
-          `✨ <b>متن با پیشنهاد هوش مصنوعی با موفقیت به‌روز شد!</b>\n\n` +
-          `📢 <b>کانال:</b> ${pending.channelTitle}\n` +
-          `📝 <b>پیش‌نمایش جدید:</b>\n<i>${contentPreview}</i>\n\n` +
-          `👇 جهت اقدام نهایی انتخاب کنید:`,
-          { parse_mode: 'HTML', reply_markup: this.getApprovalKeyboard(approvalId) }
-        );
-      } catch {}
+      await this.editPromptMessage(
+        ctx,
+        `✨ <b>متن با پیشنهاد هوش مصنوعی با موفقیت به‌روز شد!</b>\n\n` +
+        `📢 <b>کانال:</b> ${pending.channelTitle}\n` +
+        `📝 <b>پیش‌نمایش جدید:</b>\n<i>${contentPreview}</i>\n\n` +
+        `👇 جهت اقدام نهایی انتخاب کنید:`,
+        this.getApprovalKeyboard(approvalId)
+      );
     });
 
     this.bot.callbackQuery(/^cb:appr_links:(.+)$/, async (ctx) => {
@@ -2518,17 +2816,16 @@ export class TelegramBotManager {
         show_alert: true
       });
 
-      try {
-        await ctx.editMessageText(
-          `🔗 <b>لینک‌های پست با موفقیت تفکیک و متناسب‌سازی شدند!</b>\n\n` +
-          `📢 <b>کانال:</b> ${pending.channelTitle}\n` +
-          `▫️ بله: لینک‌های <code>ble.ir</code>\n` +
-          `▫️ روبیکا: لینک‌های <code>rubika.ir</code>\n` +
-          `▫️ ایتا: لینک‌های <code>eitaa.com</code>\n\n` +
-          `👇 جهت بررسی یا ارسال اقدام فرمایید:`,
-          { parse_mode: 'HTML', reply_markup: this.getApprovalKeyboard(approvalId) }
-        );
-      } catch {}
+      await this.editPromptMessage(
+        ctx,
+        `🔗 <b>لینک‌های پست با موفقیت تفکیک و متناسب‌سازی شدند!</b>\n\n` +
+        `📢 <b>کانال:</b> ${pending.channelTitle}\n` +
+        `▫️ بله: لینک‌های <code>ble.ir</code>\n` +
+        `▫️ روبیکا: لینک‌های <code>rubika.ir</code>\n` +
+        `▫️ ایتا: لینک‌های <code>eitaa.com</code>\n\n` +
+        `👇 جهت بررسی یا ارسال اقدام فرمایید:`,
+        this.getApprovalKeyboard(approvalId)
+      );
     });
 
     this.bot.callbackQuery(/^cb:appr_preview:(.+)$/, async (ctx) => {
@@ -2546,15 +2843,14 @@ export class TelegramBotManager {
 
       const kb = new InlineKeyboard().text('🔙 بازگشت به پست', `cb:appr_back:${approvalId}`);
 
-      try {
-        await ctx.editMessageText(
-          `👁️ <b>پیش‌نمایش کپشن در پیام‌رسان‌های مختلف:</b>\n\n` +
-          `🍃 <b>بله:</b>\n<i>${bText.slice(0, 180)}</i>\n\n` +
-          `🟣 <b>روبیکا:</b>\n<i>${rText.slice(0, 180)}</i>\n\n` +
-          `🟠 <b>ایتا:</b>\n<i>${eText.slice(0, 180)}</i>`,
-          { parse_mode: 'HTML', reply_markup: kb }
-        );
-      } catch {}
+      await this.editPromptMessage(
+        ctx,
+        `👁️ <b>پیش‌نمایش کپشن در پیام‌رسان‌های مختلف:</b>\n\n` +
+        `🍃 <b>بله:</b>\n<i>${bText.slice(0, 180)}</i>\n\n` +
+        `🟣 <b>روبیکا:</b>\n<i>${rText.slice(0, 180)}</i>\n\n` +
+        `🟠 <b>ایتا:</b>\n<i>${eText.slice(0, 180)}</i>`,
+        kb
+      );
     });
 
     this.bot.callbackQuery(/^cb:appr_send:(.+):(.+)$/, async (ctx) => {
@@ -2566,8 +2862,25 @@ export class TelegramBotManager {
       const pending = this.pendingApprovals.get(approvalId) || botDb.getPendingApproval(approvalId);
       if (!pending) return ctx.answerCallbackQuery({ text: 'پست یافت نشد.' });
 
+      const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      console.log(`[Telegram Approval] SINGLE-PLATFORM (${platform}) by ${adminName} (${ctx.from?.id}) for approvalId=${approvalId} (channel=${pending.channelTitle}, postId=${pending.postId})`);
+
       const platFa = platform === 'bale' ? 'بله' : (platform === 'rubika' ? 'روبیکا' : 'ایتا');
-      await ctx.answerCallbackQuery({ text: `⏳ در حال ارسال فقط به ${platFa}...` });
+      if (!pending.isAlbum && pending.fileId && (!pending.filePath || !existsSync(pending.filePath))) {
+        await ctx.answerCallbackQuery({ text: '⏳ در حال دریافت فایل از تلگرام...' }).catch(() => {});
+        try {
+          const dl = await this.downloadTelegramFileStream(pending.fileId);
+          pending.filePath = dl.filePath;
+          pending.fileName = dl.fileName;
+        } catch (dlErr: any) {
+          const errText = dlErr?.message || String(dlErr);
+          const msg = errText.includes('file is too big')
+            ? '❌ فایل بالای ۲۰ مگابایت است و از تلگرام قابل دانلود نیست. از پنل وب ارسال کنید.'
+            : '⚠️ خطای موقت شبکه در دریافت فایل از تلگرام؛ دوباره تلاش کنید.';
+          return ctx.answerCallbackQuery({ text: msg, show_alert: true }).catch(() => {});
+        }
+      }
+      await ctx.answerCallbackQuery({ text: `⏳ در حال ارسال فقط به ${platFa}...` }).catch(() => {});
 
       try {
         const channel = pending.channel || config.settings.channels.find(c => c.id === pending.channelId);
@@ -2607,7 +2920,200 @@ export class TelegramBotManager {
           await ctx.reply(`❌ خطا در ارسال اختصاصی به ${platFa}:\n${platRes?.error || 'ارسال ناموفق بود'}`, { parse_mode: 'HTML' });
         }
       } catch (err: any) {
-        await ctx.reply(`❌ خطا در ارسال به ${platFa}: ${err.message || String(err)}`);
+        try {
+          await ctx.reply(`❌ خطا در ارسال به ${platFa}: ${err.message || String(err)}`);
+        } catch {}
+      }
+    });
+
+    // ================= Sub-Brand Multi-Select Forward Handlers =================
+    const getSubBrandEntry = (sbId: string): SubBrandPending | undefined => {
+      let entry = this.pendingSubBrands.get(sbId);
+      if (!entry) {
+        const saved = botDb.getSubBrandPending(sbId);
+        if (saved) {
+          entry = {
+            ...saved,
+            selected: new Set<string>(Array.isArray(saved.selected) ? saved.selected : [])
+          };
+          this.pendingSubBrands.set(sbId, entry);
+        }
+      }
+      return entry;
+    };
+
+    const persistSubBrandEntry = (entry: SubBrandPending) => {
+      botDb.saveSubBrandPending(entry.id, {
+        ...entry,
+        selected: Array.from(entry.selected)
+      }, entry.createdAt);
+    };
+
+    this.bot.callbackQuery(/^cb:sb_tog:([^:]+):([^:]+)$/, async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' }).catch(() => {});
+      }
+      const sbId = String(ctx.match[1]);
+      const key = String(ctx.match[2]);
+      const entry = getSubBrandEntry(sbId);
+      if (!entry || entry.resolved) {
+        return ctx.answerCallbackQuery({ text: '⚠️ این مورد قبلاً تعیین تکلیف شده یا منقضی شده است.', show_alert: true }).catch(() => {});
+      }
+
+      if (entry.selected.has(key)) entry.selected.delete(key);
+      else entry.selected.add(key);
+      persistSubBrandEntry(entry);
+
+      await ctx.answerCallbackQuery().catch(() => {});
+      try {
+        await ctx.editMessageReplyMarkup({ reply_markup: this.buildSubBrandKeyboard(entry) });
+      } catch {}
+    });
+
+    this.bot.callbackQuery(/^cb:sb_go:(.+)$/, async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' }).catch(() => {});
+      }
+      const sbId = String(ctx.match[1]);
+      const entry = getSubBrandEntry(sbId);
+      if (!entry || entry.resolved) {
+        return ctx.answerCallbackQuery({ text: '⚠️ این مورد قبلاً تعیین تکلیف شده یا منقضی شده است.', show_alert: true }).catch(() => {});
+      }
+      if (entry.selected.size === 0) {
+        return ctx.answerCallbackQuery({
+          text: 'لطفاً حداقل یک کانال انتخاب کنید یا دکمه «همه» / «هیچی» را بزنید.',
+          show_alert: true
+        }).catch(() => {});
+      }
+
+      entry.resolved = true;
+      this.pendingSubBrands.delete(sbId);
+      botDb.deleteSubBrandPending(sbId);
+      const targets = SUB_BRAND_CHANNELS.filter(c => entry.selected.has(c.key));
+      const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      console.log(`[SubBrand] SEND SELECTED (${targets.map(t => t.key).join(',')}) by ${adminName} for ${sbId}`);
+      await ctx.answerCallbackQuery({ text: `⏳ در حال ارسال به ${targets.length} کانال...` }).catch(() => {});
+      await this.syncAllPromptCopies(
+        ctx,
+        entry.deliveredMessages,
+        `⏳ <b>در حال ارسال به ${targets.length} کانال زیربرند توسط ${adminName}...</b>`
+      );
+
+      void (async () => {
+        try {
+          const summary = await this.dispatchToSubBrandChannels(entry, targets);
+          await this.syncAllPromptCopies(
+            ctx,
+            entry.deliveredMessages,
+            `✅ <b>بازنشر زیربرند توسط ${adminName} انجام شد:</b>\n\n${summary}`
+          );
+        } catch (err: any) {
+          console.error('[SubBrand] Error in cb:sb_go:', err);
+        }
+      })();
+    });
+
+    this.bot.callbackQuery(/^cb:sb_all:(.+)$/, async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' }).catch(() => {});
+      }
+      const sbId = String(ctx.match[1]);
+      const entry = getSubBrandEntry(sbId);
+      if (!entry || entry.resolved) {
+        return ctx.answerCallbackQuery({ text: '⚠️ این مورد قبلاً تعیین تکلیف شده یا منقضی شده است.', show_alert: true }).catch(() => {});
+      }
+
+      entry.resolved = true;
+      this.pendingSubBrands.delete(sbId);
+      botDb.deleteSubBrandPending(sbId);
+      const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      console.log(`[SubBrand] SEND ALL by ${adminName} for ${sbId}`);
+      await ctx.answerCallbackQuery({ text: '⏳ در حال ارسال به همه ۶ کانال...' }).catch(() => {});
+      await this.syncAllPromptCopies(
+        ctx,
+        entry.deliveredMessages,
+        `⏳ <b>در حال ارسال به همه ۶ کانال زیربرند توسط ${adminName}...</b>`
+      );
+
+      void (async () => {
+        try {
+          const summary = await this.dispatchToSubBrandChannels(entry, [...SUB_BRAND_CHANNELS]);
+          await this.syncAllPromptCopies(
+            ctx,
+            entry.deliveredMessages,
+            `✅ <b>بازنشر در همه ۶ کانال زیربرند توسط ${adminName} انجام شد:</b>\n\n${summary}`
+          );
+        } catch (err: any) {
+          console.error('[SubBrand] Error in cb:sb_all:', err);
+        }
+      })();
+    });
+
+    this.bot.callbackQuery(/^cb:sb_none:(.+)$/, async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' }).catch(() => {});
+      }
+      const sbId = String(ctx.match[1]);
+      const entry = getSubBrandEntry(sbId);
+      if (!entry || entry.resolved) {
+        return ctx.answerCallbackQuery({ text: '⚠️ این مورد قبلاً تعیین تکلیف شده است.' }).catch(() => {});
+      }
+
+      entry.resolved = true;
+      this.pendingSubBrands.delete(sbId);
+      botDb.deleteSubBrandPending(sbId);
+      const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      console.log(`[SubBrand] CANCELLED (NONE) by ${adminName} for ${sbId}`);
+      await ctx.answerCallbackQuery({ text: '❌ لغو شد (هیچی).' }).catch(() => {});
+      await this.syncAllPromptCopies(
+        ctx,
+        entry.deliveredMessages,
+        `❌ <b>بازنشر در کانال‌های زیربرند توسط ${adminName} لغو شد (هیچی).</b>`
+      );
+    });
+
+    // ================= Manual Retry Button Handler =================
+    this.bot.callbackQuery(/^cb:retry_job:(\d+)$/, async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' });
+      }
+      const jobId = Number(ctx.match[1]);
+      const job = botDb.getRetryJobById(jobId);
+      if (!job) {
+        return ctx.answerCallbackQuery({ text: '⚠️ این مورد در صف یافت نشد یا منقضی شده است.', show_alert: true });
+      }
+      if (job.status === 'completed') {
+        await ctx.answerCallbackQuery({ text: '✅ این پست قبلاً با موفقیت ارسال شده است.' });
+        try {
+          await ctx.editMessageText('✅ <b>این پست قبلاً با موفقیت ارسال شده است.</b>', { parse_mode: 'HTML' });
+        } catch {}
+        return;
+      }
+
+      const platFa = job.platform === 'bale' ? '🍃 بله' : (job.platform === 'rubika' ? '🟣 روبیکا' : '🟠 ایتا');
+      await ctx.answerCallbackQuery({ text: `⏳ در حال تلاش مجدد برای ${platFa}...` });
+
+      const ok = await retryQueue.retryManually(jobId);
+      const adminName = `@${ctx.from?.username || ctx.from?.first_name || 'Admin'}`;
+      if (ok) {
+        try {
+          await ctx.editMessageText(
+            `✅ <b>ارسال مجدد به ${platFa} با موفقیت انجام شد!</b>\n👤 توسط ${adminName}`,
+            { parse_mode: 'HTML' }
+          );
+        } catch {}
+      } else {
+        const updated = botDb.getRetryJobById(jobId);
+        const errText = updated?.last_error || 'ارسال ناموفق بود';
+        try {
+          await ctx.editMessageText(
+            `⚠️ <b>تلاش مجدد به ${platFa} ناموفق بود</b>\n💬 <code>${escapeHtml(errText.slice(0, 180))}</code>`,
+            {
+              parse_mode: 'HTML',
+              reply_markup: new InlineKeyboard().text('🔄 تلاش مجدد', `cb:retry_job:${jobId}`)
+            }
+          );
+        } catch {}
       }
     });
 
@@ -2621,15 +3127,14 @@ export class TelegramBotManager {
 
       await ctx.answerCallbackQuery();
       const contentPreview = (pending.caption || pending.text || '(بدون کپشن/متن)').slice(0, 300);
-      try {
-        await ctx.editMessageText(
-          `📋 <b>پست در انتظار تایید برای بازنشر:</b>\n\n` +
-          `📢 <b>کانال:</b> ${pending.channelTitle}\n` +
-          `📝 <b>پیش‌نمایش محتوا:</b>\n<i>${contentPreview}</i>\n\n` +
-          `👇 لطفاً از گزینه‌های زیر اقدام نمایید:`,
-          { parse_mode: 'HTML', reply_markup: this.getApprovalKeyboard(approvalId) }
-        );
-      } catch {}
+      await this.editPromptMessage(
+        ctx,
+        `📋 <b>پست در انتظار تایید برای بازنشر:</b>\n\n` +
+        `📢 <b>کانال:</b> ${pending.channelTitle}\n` +
+        `📝 <b>پیش‌نمایش محتوا:</b>\n<i>${contentPreview}</i>\n\n` +
+        `👇 لطفاً از گزینه‌های زیر اقدام نمایید:`,
+        this.getApprovalKeyboard(approvalId)
+      );
     });
 
     this.bot.callbackQuery('cb:test_conns', async (ctx) => {
@@ -2922,6 +3427,14 @@ export class TelegramBotManager {
       );
     });
 
+    this.bot.callbackQuery('cb:goftino_status', async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' });
+      }
+      await ctx.answerCallbackQuery();
+      await this.sendGoftinoStatus(ctx, true);
+    });
+
     this.bot.callbackQuery('cb:list_scheduled', async (ctx) => {
       if (!this.isAuthorizedAdmin(ctx.from)) {
         return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' });
@@ -2949,12 +3462,21 @@ export class TelegramBotManager {
     });
 
     this.isRunning = true;
+    this.botStartTime = Date.now();
+    this.runMaintenanceCleanup();
+    if (!this.maintenanceTimer) {
+      this.maintenanceTimer = setInterval(() => this.runMaintenanceCleanup(), 6 * 3600_000);
+    }
+    let isFirstStart = true;
     while (this.isRunning) {
       try {
-        await this.bot.api.deleteWebhook({ drop_pending_updates: false });
+        // Drop pending updates only on initial startup so posts sent while the bot was offline are skipped,
+        // while preserving updates during brief network reconnects.
+        await this.bot.api.deleteWebhook({ drop_pending_updates: isFirstStart });
+        isFirstStart = false;
         console.log('[Telegram] Starting grammY bot polling...');
         await this.bot.start({
-          allowed_updates: ['message', 'channel_post', 'edited_channel_post', 'callback_query', 'my_chat_member'],
+          allowed_updates: ['message', 'channel_post', 'callback_query', 'my_chat_member'],
           onStart: (info) => {
             console.log(`[Telegram] Bot started: @${info.username} (id: ${info.id})`);
           }
@@ -3030,7 +3552,443 @@ export class TelegramBotManager {
     await ctx.reply(msg, { parse_mode: 'HTML', reply_markup: kb });
   }
 
+  private runMaintenanceCleanup(): void {
+    try {
+      const now = Date.now();
+      const tempDir = join(process.cwd(), 'data', 'temp');
+      if (existsSync(tempDir)) {
+        const cutoff = now - 24 * 3600_000;
+        let removedFiles = 0;
+        for (const name of readdirSync(tempDir)) {
+          const fullPath = join(tempDir, name);
+          try {
+            const st = statSync(fullPath);
+            if (st.isFile() && st.mtimeMs < cutoff) {
+              unlinkSync(fullPath);
+              removedFiles++;
+            }
+          } catch {}
+        }
+        if (removedFiles > 0) {
+          console.log(`[Maintenance] Removed ${removedFiles} expired temp file(s).`);
+        }
+      }
+
+      for (const [k, v] of this.pendingApprovals.entries()) {
+        if ((v.createdAt || v.date || 0) < now - 24 * 3600_000) this.pendingApprovals.delete(k);
+      }
+      for (const [k, v] of this.pendingSubBrands.entries()) {
+        if (v.createdAt < now - 24 * 3600_000) this.pendingSubBrands.delete(k);
+      }
+      for (const [k, v] of this.pendingUploads.entries()) {
+        if (v.date < now - 3600_000) this.pendingUploads.delete(k);
+      }
+      for (const [k, v] of this.pendingSchedule.entries()) {
+        if (v.timestamp < now - 3600_000) this.pendingSchedule.delete(k);
+      }
+      for (const [k, v] of this.pendingChannelWizard.entries()) {
+        if (v.timestamp < now - 3600_000) this.pendingChannelWizard.delete(k);
+      }
+
+      botDb.runMaintenance(24);
+    } catch (err) {
+      console.warn('[Maintenance] Cleanup error:', err);
+    }
+  }
+
+  private buildSubBrandKeyboard(entry: SubBrandPending): InlineKeyboard {
+    const kb = new InlineKeyboard();
+    for (let i = 0; i < SUB_BRAND_CHANNELS.length; i++) {
+      const ch = SUB_BRAND_CHANNELS[i];
+      const checked = entry.selected.has(ch.key);
+      kb.text(`${checked ? '✅' : '⬜'} ${ch.title}`, `cb:sb_tog:${entry.id}:${ch.key}`);
+      if (i % 2 === 1) kb.row();
+    }
+    if (SUB_BRAND_CHANNELS.length % 2 !== 0) kb.row();
+
+    kb.text(`🚀 ارسال انتخاب‌شده‌ها (${entry.selected.size})`, `cb:sb_go:${entry.id}`).row();
+    kb.text('📢 همه کانال‌ها', `cb:sb_all:${entry.id}`)
+      .text('❌ هیچی', `cb:sb_none:${entry.id}`);
+    return kb;
+  }
+
+  private async promptSubBrandForward(params: {
+    mediaType: string;
+    fileId?: string;
+    text?: string;
+    caption?: string;
+    isAlbum?: boolean;
+    albumItems?: { mediaType: string; fileId: string }[];
+  }): Promise<void> {
+    if (!this.bot) return;
+    const adminIds = config.settings.admin_chat_ids || [];
+    if (adminIds.length === 0) return;
+
+    const sbId = `sb_${Date.now()}_${Math.random().toString(36).substring(2, 6)}`;
+    const entry: SubBrandPending = {
+      id: sbId,
+      mediaType: params.mediaType,
+      fileId: params.fileId,
+      text: params.text,
+      caption: params.caption,
+      isAlbum: params.isAlbum,
+      albumItems: params.albumItems,
+      selected: new Set<string>(),
+      resolved: false,
+      createdAt: Date.now()
+    };
+    this.pendingSubBrands.set(sbId, entry);
+    botDb.saveSubBrandPending(sbId, {
+      ...entry,
+      selected: []
+    }, entry.createdAt);
+
+    const preview = escapeHtml((params.caption || params.text || '(بدون متن/کپشن)').slice(0, 260));
+    const promptMsg = (
+      `🧩 <b>پست جدید در «سیکاپ هلث» منتشر شد!</b>\n\n` +
+      `آیا این محتوا به کانال‌های زیربرند مرتبط است که در آن‌ها هم بازنشر شود؟\n\n` +
+      `📝 <b>پیش‌نمایش:</b>\n<i>${preview}</i>\n\n` +
+      `👇 می‌توانید یک یا چند کانال را تیک بزنید و «ارسال انتخاب‌شده‌ها» را بزنید، یا «همه» / «هیچی» را انتخاب کنید:`
+    );
+
+    const kb = this.buildSubBrandKeyboard(entry);
+    const previewMediaType = params.isAlbum ? params.albumItems?.[0]?.mediaType : params.mediaType;
+    const previewFileId = params.isAlbum ? params.albumItems?.[0]?.fileId : params.fileId;
+    // Send only to full admins (not restricted channel-only admins like @AliFallllah)
+    const restrictedId = 120433919;
+    const deliveredMessages: DeliveredPromptMessage[] = [];
+    for (const chatId of adminIds) {
+      if (Number(chatId) === restrictedId) continue;
+      try {
+        const sentMsg = await this.sendMediaOrTextPrompt(chatId, promptMsg, kb, previewMediaType, previewFileId);
+        if (sentMsg?.message_id) {
+          const sentIsMedia = Boolean(sentMsg?.photo || sentMsg?.video || sentMsg?.animation || sentMsg?.document || sentMsg?.audio || sentMsg?.voice || (previewFileId && previewMediaType && previewMediaType !== 'text'));
+          deliveredMessages.push({ chatId, messageId: sentMsg.message_id, isMedia: sentIsMedia });
+        }
+        console.log(`[SubBrand] Sent PV prompt ${sbId} to admin ${chatId}`);
+      } catch (err) {
+        console.warn(`[SubBrand] Failed to send PV prompt to ${chatId}:`, err);
+      }
+    }
+    if (deliveredMessages.length > 0) {
+      entry.deliveredMessages = deliveredMessages;
+      this.pendingSubBrands.set(sbId, entry);
+      botDb.saveSubBrandPending(sbId, {
+        ...entry,
+        selected: Array.from(entry.selected)
+      }, entry.createdAt);
+    }
+  }
+
+  private async sendMediaOrTextPrompt(
+    chatId: string | number,
+    htmlText: string,
+    kb: InlineKeyboard,
+    mediaType?: string,
+    fileId?: string
+  ): Promise<any> {
+    if (!this.bot) throw new Error('Bot not initialized');
+    if (fileId && mediaType && mediaType !== 'text') {
+      const caption = htmlText.slice(0, 1024);
+      const opts = { caption, parse_mode: 'HTML' as const, reply_markup: kb };
+      try {
+        if (mediaType === 'photo') return await this.bot.api.sendPhoto(chatId, fileId, opts);
+        if (mediaType === 'video') return await this.bot.api.sendVideo(chatId, fileId, opts);
+        if (mediaType === 'animation') return await this.bot.api.sendAnimation(chatId, fileId, opts);
+        if (mediaType === 'audio') return await this.bot.api.sendAudio(chatId, fileId, opts);
+        if (mediaType === 'voice') return await this.bot.api.sendVoice(chatId, fileId, opts);
+        return await this.bot.api.sendDocument(chatId, fileId, opts);
+      } catch (mediaErr) {
+        console.warn(`[Telegram] Could not attach media (${mediaType}) to prompt, falling back to text:`, mediaErr);
+      }
+    }
+    try {
+      return await this.bot.api.sendMessage(chatId, htmlText, { parse_mode: 'HTML', reply_markup: kb });
+    } catch {
+      return await this.bot.api.sendMessage(chatId, htmlText.replace(/<[^>]*>/g, ''), { reply_markup: kb });
+    }
+  }
+
+  private async syncAllPromptCopies(
+    ctx: any,
+    deliveredMessages: DeliveredPromptMessage[] | undefined,
+    htmlText: string,
+    kb?: InlineKeyboard
+  ): Promise<void> {
+    await this.editPromptMessage(ctx, htmlText, kb);
+    if (!this.bot || !deliveredMessages || deliveredMessages.length === 0) return;
+
+    const currentChatId = String(ctx.chat?.id ?? '');
+    const currentMsgId = Number(ctx.callbackQuery?.message?.message_id ?? 0);
+
+    await Promise.allSettled(
+      deliveredMessages.map(async (target) => {
+        if (String(target.chatId) === currentChatId && target.messageId === currentMsgId) {
+          return;
+        }
+        try {
+          if (target.isMedia) {
+            await this.bot!.api.editMessageCaption(target.chatId, target.messageId, {
+              caption: htmlText.slice(0, 1024),
+              parse_mode: 'HTML',
+              ...(kb ? { reply_markup: kb } : {})
+            });
+          } else {
+            await this.bot!.api.editMessageText(target.chatId, target.messageId, htmlText, {
+              parse_mode: 'HTML',
+              ...(kb ? { reply_markup: kb } : {})
+            });
+          }
+        } catch {
+          try {
+            if (target.isMedia) {
+              await this.bot!.api.editMessageCaption(target.chatId, target.messageId, {
+                caption: htmlText.replace(/<[^>]*>/g, '').slice(0, 1024),
+                ...(kb ? { reply_markup: kb } : {})
+              });
+            } else {
+              await this.bot!.api.editMessageText(target.chatId, target.messageId, htmlText.replace(/<[^>]*>/g, ''), {
+                ...(kb ? { reply_markup: kb } : {})
+              });
+            }
+          } catch {}
+        }
+      })
+    );
+  }
+
+  private async editPromptMessage(ctx: any, htmlText: string, kb?: InlineKeyboard): Promise<void> {
+    const msg = ctx.callbackQuery?.message;
+    const isMedia = Boolean(msg?.photo || msg?.video || msg?.animation || msg?.document || msg?.audio || msg?.voice);
+    try {
+      if (isMedia) {
+        await ctx.editMessageCaption({
+          caption: htmlText.slice(0, 1024),
+          parse_mode: 'HTML',
+          ...(kb ? { reply_markup: kb } : {})
+        });
+      } else {
+        await ctx.editMessageText(htmlText, {
+          parse_mode: 'HTML',
+          ...(kb ? { reply_markup: kb } : {})
+        });
+      }
+    } catch {
+      try {
+        if (isMedia) {
+          await ctx.editMessageCaption({
+            caption: htmlText.replace(/<[^>]*>/g, '').slice(0, 1024),
+            ...(kb ? { reply_markup: kb } : {})
+          });
+        } else {
+          await ctx.editMessageText(htmlText.replace(/<[^>]*>/g, ''), {
+            ...(kb ? { reply_markup: kb } : {})
+          });
+        }
+      } catch {}
+    }
+  }
+
+  private async dispatchToSubBrandChannels(
+    entry: SubBrandPending,
+    targets: ReadonlyArray<{ key: string; title: string; telegramId: string; baleId: string }>
+  ): Promise<string> {
+    if (!this.bot) return '❌ ربات فعال نیست.';
+    const replaceAdmin = (s?: string) =>
+      (s || '').replace(/@surmelynaAdmin\b/gi, '@sikaapAdmin');
+
+    const cleanCaption = replaceAdmin(entry.caption);
+    const cleanText = replaceAdmin(entry.text);
+
+    // Pre-download media once for Bale if Bale is enabled and targets exist
+    const baleEnabled = baleService.isEnabled() && baleService.isConfigured();
+    let baleSingleMedia: { data: ArrayBuffer; fileName: string } | null = null;
+    let baleAlbumMedia: Array<{ mediaType: string; data: ArrayBuffer; fileName: string }> = [];
+    let baleDownloadError = '';
+
+    if (baleEnabled) {
+      try {
+        if (entry.isAlbum && entry.albumItems && entry.albumItems.length > 0) {
+          for (const it of entry.albumItems) {
+            const dl = await this.downloadTelegramFile(it.fileId);
+            baleAlbumMedia.push({ mediaType: it.mediaType, data: dl.data, fileName: dl.fileName });
+          }
+        } else if (entry.fileId) {
+          baleSingleMedia = await this.downloadTelegramFile(entry.fileId);
+        }
+      } catch (dlErr: any) {
+        const msg = dlErr?.message || String(dlErr);
+        baleDownloadError = msg.includes('file is too big') ? 'حجم فایل بالای ۲۰ مگابایت' : msg.slice(0, 80);
+      }
+    }
+
+    const lines = await Promise.all(
+      targets.map(async (t) => {
+        let tgStatus = '';
+        try {
+          if (entry.isAlbum && entry.albumItems && entry.albumItems.length > 0) {
+            const mediaGroup = entry.albumItems.map((it, idx) => ({
+              type: (it.mediaType === 'video' ? 'video' : it.mediaType === 'document' ? 'document' : 'photo') as any,
+              media: it.fileId,
+              ...(idx === 0 && cleanCaption ? { caption: cleanCaption.slice(0, 1024) } : {})
+            }));
+            await this.bot!.api.sendMediaGroup(t.telegramId, mediaGroup);
+          } else if (entry.fileId) {
+            const capOpt = cleanCaption ? { caption: cleanCaption.slice(0, 1024) } : {};
+            if (entry.mediaType === 'photo') await this.bot!.api.sendPhoto(t.telegramId, entry.fileId, capOpt);
+            else if (entry.mediaType === 'video') await this.bot!.api.sendVideo(t.telegramId, entry.fileId, capOpt);
+            else if (entry.mediaType === 'animation') await this.bot!.api.sendAnimation(t.telegramId, entry.fileId, capOpt);
+            else if (entry.mediaType === 'audio') await this.bot!.api.sendAudio(t.telegramId, entry.fileId, capOpt);
+            else if (entry.mediaType === 'voice') await this.bot!.api.sendVoice(t.telegramId, entry.fileId, capOpt);
+            else await this.bot!.api.sendDocument(t.telegramId, entry.fileId, capOpt);
+          } else if (cleanText) {
+            await this.bot!.api.sendMessage(t.telegramId, cleanText.slice(0, 4096));
+          }
+          tgStatus = 'تلگرام ✅';
+        } catch (err: any) {
+          tgStatus = `تلگرام ❌ (${escapeHtml((err?.message || String(err)).slice(0, 60))})`;
+        }
+
+        let baleStatus = '';
+        if (baleEnabled && t.baleId) {
+          if (baleDownloadError) {
+            baleStatus = ` | بله ❌ (${escapeHtml(baleDownloadError)})`;
+          } else {
+            try {
+              if (entry.isAlbum && baleAlbumMedia.length > 0) {
+                const baleCap = dispatcher.rewriteUtmForPlatform(cleanCaption, 'bale');
+                let allOk = true;
+                let lastErr = '';
+                for (let i = 0; i < baleAlbumMedia.length; i++) {
+                  const it = baleAlbumMedia[i];
+                  const r = await baleService.sendMedia(it.mediaType, it.data, it.fileName, i === 0 ? baleCap : '', t.baleId);
+                  if (!r.success) { allOk = false; lastErr = r.error || 'خطا'; }
+                }
+                baleStatus = allOk ? ' | بله ✅' : ` | بله ❌ (${escapeHtml(lastErr.slice(0, 60))})`;
+              } else if (baleSingleMedia) {
+                const baleCap = dispatcher.rewriteUtmForPlatform(cleanCaption, 'bale');
+                const r = await baleService.sendMedia(entry.mediaType, baleSingleMedia.data, baleSingleMedia.fileName, baleCap, t.baleId);
+                baleStatus = r.success ? ' | بله ✅' : ` | بله ❌ (${escapeHtml((r.error || 'خطا').slice(0, 60))})`;
+              } else if (cleanText) {
+                const baleTxt = dispatcher.rewriteUtmForPlatform(cleanText, 'bale');
+                const r = await baleService.sendText(baleTxt, t.baleId);
+                baleStatus = r.success ? ' | بله ✅' : ` | بله ❌ (${escapeHtml((r.error || 'خطا').slice(0, 60))})`;
+              }
+            } catch (err: any) {
+              baleStatus = ` | بله ❌ (${escapeHtml((err?.message || String(err)).slice(0, 60))})`;
+            }
+          }
+        }
+
+        return `• <b>${t.title}</b>: ${tgStatus}${baleStatus}`;
+      })
+    );
+    return lines.join('\n');
+  }
+
+  private formatDurationFa(totalSeconds: number): string {
+    const s = Math.max(0, Math.floor(totalSeconds));
+    const h = Math.floor(s / 3600);
+    const m = Math.floor((s % 3600) / 60);
+    const sec = s % 60;
+    if (h > 0) return `${h} ساعت و ${m} دقیقه`;
+    if (m > 0) return `${m} دقیقه و ${sec} ثانیه`;
+    return `${sec} ثانیه`;
+  }
+
+  private async sendGoftinoStatus(ctx: Context, editMessage: boolean): Promise<void> {
+    const healthUrl = process.env.GOFTINO_HEALTH_URL || 'http://127.0.0.1:3000/health';
+    const kb = new InlineKeyboard()
+      .text('🔄 بروزرسانی', 'cb:goftino_status')
+      .text('🔙 منوی اصلی', 'cb:main_menu');
+
+    let text = '';
+    try {
+      const res = await fetch(healthUrl, { signal: AbortSignal.timeout(4000) });
+      if (!res.ok) {
+        throw new Error(`HTTP ${res.status}`);
+      }
+      const data = (await res.json()) as {
+        status?: string;
+        uptimeSeconds?: number;
+        pausedChatsCount?: number;
+        catalog?: { count?: number; syncedAt?: string | null };
+        ai?: {
+          aiStatus?: 'ok' | 'down';
+          models?: Array<{ model: string; status: string; cooldownRemainingSec: number }>;
+          faqCacheSize?: number;
+          stats?: {
+            aiRequests?: number;
+            localReplies?: number;
+            cacheHits?: number;
+            promptTokens?: number;
+            completionTokens?: number;
+            totalTokens?: number;
+            lastError?: string | null;
+            lastErrorAt?: string | null;
+          };
+        };
+      };
+
+      const aiOk = data.ai?.aiStatus === 'ok';
+      const aiBadge = aiOk ? '🟢 متصل و آماده' : '🔴 قطع / در انتظار';
+      const modelsLines = (data.ai?.models || []).map((m, idx) => {
+        const state =
+          m.status === 'ready'
+            ? '🟢 آماده'
+            : `🟡 استراحت (${this.formatDurationFa(m.cooldownRemainingSec)})`;
+        return `  ${idx + 1}. <code>${escapeHtml(m.model)}</code> — ${state}`;
+      });
+
+      const st = data.ai?.stats || {};
+      const lines = [
+        `💬 <b>وضعیت ربات گفتینو</b>`,
+        ``,
+        `• سرویس: 🟢 آنلاین (<code>${this.formatDurationFa(data.uptimeSeconds || 0)}</code>)`,
+        `• هوش مصنوعی: ${aiBadge}`,
+        `• کاتالوگ: <b>${data.catalog?.count ?? 0}</b> محصول`,
+        `• چت‌های ارجاع به پشتیبان: <b>${data.pausedChatsCount ?? 0}</b>`,
+        ``,
+        `🤖 <b>مدل‌ها (به ترتیب اولویت):</b>`,
+        ...(modelsLines.length > 0 ? modelsLines : ['  • مدلی ثبت نشده']),
+        ``,
+        `📊 <b>آمار از زمان روشن شدن:</b>`,
+        `  • درخواست AI: <b>${st.aiRequests ?? 0}</b> | پاسخ فوری/کش (۰ توکن): <b>${(st.localReplies ?? 0) + (st.cacheHits ?? 0)}</b>`,
+        `  • توکن ورودی: <code>${(st.promptTokens ?? 0).toLocaleString('en-US')}</code> | خروجی: <code>${(st.completionTokens ?? 0).toLocaleString('en-US')}</code>`,
+        `  • جمع کل توکن: <b>${(st.totalTokens ?? 0).toLocaleString('en-US')}</b> | کش FAQ: <b>${data.ai?.faqCacheSize ?? 0}</b>`,
+      ];
+
+      if (st.lastError) {
+        lines.push('', `⚠️ <b>آخرین خطا:</b> <code>${escapeHtml(st.lastError)}</code>`);
+      }
+
+      text = lines.join('\n');
+    } catch (err: any) {
+      text =
+        `💬 <b>وضعیت ربات گفتینو</b>\n\n` +
+        `🔴 <b>سرویس گفتینو در دسترس نیست!</b>\n` +
+        `❌ خطا: <code>${escapeHtml(err?.message || String(err))}</code>`;
+    }
+
+    try {
+      if (editMessage) {
+        await ctx.editMessageText(text, { parse_mode: 'HTML', reply_markup: kb });
+      } else {
+        await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb });
+      }
+    } catch (err: any) {
+      const msg = String(err?.description || err?.message || '');
+      if (!msg.includes('message is not modified')) {
+        await ctx.reply(text, { parse_mode: 'HTML', reply_markup: kb }).catch(() => {});
+      }
+    }
+  }
+
   public async stop(): Promise<void> {
+    if (this.maintenanceTimer) {
+      clearInterval(this.maintenanceTimer);
+      this.maintenanceTimer = null;
+    }
     if (this.bot && this.isRunning) {
       await this.bot.stop();
       this.isRunning = false;

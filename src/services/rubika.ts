@@ -164,7 +164,7 @@ export class RubikaService {
       const upRes = await fetch(uploadUrl, {
         method: 'POST',
         body: form,
-        signal: AbortSignal.timeout(60000)
+        signal: AbortSignal.timeout(25000)
       });
       const upData = await upRes.json() as any;
 
@@ -173,7 +173,7 @@ export class RubikaService {
           success: false,
           platform: 'rubika',
           channel: targetChannel,
-          error: `آپلود فایل در سرور مدیا روبیکا ناموفق بود: ${upData?.dev_message || upRes.status}`
+          error: `آپلود فایل در سرور مدیا روبیکا ناموفق بود: ${upData?.dev_message || upData?.status || upRes.status}`
         };
       }
 

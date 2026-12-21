@@ -106,7 +106,12 @@ export class RetryQueueService {
     if (result.success) {
       console.log(`[RetryQueue] ✅ Job #${job.id} succeeded on attempt ${currentAttempt}!`);
       botDb.completeRetryJob(job.id);
-      if (job.file_path && existsSync(job.file_path) && job.file_path.includes('temp')) {
+      if (
+        job.file_path &&
+        existsSync(job.file_path) &&
+        job.file_path.includes('temp') &&
+        !botDb.hasOtherPendingRetryWithFile(job.file_path, job.id)
+      ) {
         try { unlinkSync(job.file_path); } catch {}
       }
       statsService.recordPlatformResults({
@@ -120,9 +125,7 @@ export class RetryQueueService {
       console.warn(`[RetryQueue] ❌ Job #${job.id} failed on attempt ${currentAttempt}: ${result.error || 'خطای نامشخص'}`);
       if (currentAttempt >= job.max_attempts) {
         botDb.failRetryJob(job.id, result.error || 'حداکثر تلاش‌ها انجام شد اما ارسال ناموفق بود.');
-        if (job.file_path && existsSync(job.file_path) && job.file_path.includes('temp')) {
-          try { unlinkSync(job.file_path); } catch {}
-        }
+        // Keep temp file up to 24h (cleaned by runMaintenanceCleanup) so manual retry button still works
         eventBus.broadcast('retry', { jobId: job.id, status: 'failed', platform: job.platform, error: result.error });
       } else {
         // Exponential backoff: 30s, 90s, 270s...
@@ -136,8 +139,7 @@ export class RetryQueueService {
   }
 
   public async retryManually(jobId: number): Promise<boolean> {
-    const jobs = botDb.getPendingRetries();
-    const job = jobs.find(j => j.id === jobId);
+    const job = botDb.getRetryJobById(jobId);
     if (!job) return false;
     return await this.executeJob(job);
   }

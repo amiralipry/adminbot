@@ -1,9 +1,13 @@
+import dns from 'node:dns';
+dns.setDefaultResultOrder('ipv4first');
+
 import { config } from './config';
 import { telegramBot } from './bot/telegram';
 import { startWebServer } from './web/server';
 import { dailyReportScheduler } from './services/scheduler';
 import { postScheduler } from './services/postScheduler';
 import { retryQueue } from './services/retryQueue';
+import { baleService } from './services/bale';
 
 console.log('\n======================================================================');
 console.log('🚀 ربات بازنشر محتوای چندکاناله (تلگرام ➔ بله، روبیکا و ایتا)');
@@ -51,9 +55,13 @@ postScheduler.start();
 // 5. Start Smart Retry Queue (Exponential backoff for transient failures)
 retryQueue.start();
 
+// 6. Start Bale Channel Monitor (Records live Bale channel posts every 60s)
+baleService.startChannelMonitor();
+
 // Graceful shutdown
 process.on('SIGINT', async () => {
   console.log('\n👋 Shutting down services...');
+  baleService.stopChannelMonitor();
   retryQueue.stop();
   dailyReportScheduler.stop();
   postScheduler.stop();
@@ -63,6 +71,7 @@ process.on('SIGINT', async () => {
 
 process.on('SIGTERM', async () => {
   console.log('\n👋 Terminating services...');
+  baleService.stopChannelMonitor();
   retryQueue.stop();
   dailyReportScheduler.stop();
   postScheduler.stop();

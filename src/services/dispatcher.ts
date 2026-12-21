@@ -16,6 +16,7 @@ export interface FailureAlertInfo {
   mediaType: string;
   source: string;
   attempts: number;
+  retryJobId?: number;
 }
 
 export class Dispatcher {
@@ -61,6 +62,19 @@ export class Dispatcher {
     return filteredLines.join('\n').trim();
   }
 
+  /**
+   * Rewrites utm_medium in any URL for the target messenger platform
+   * (telegram: tg, bale: bl, rubika: rb, eitaa: et).
+   */
+  public rewriteUtmForPlatform(text: string, platform: 'bale' | 'rubika' | 'eitaa'): string {
+    if (!text) return text;
+    const mediumMap = { bale: 'bl', rubika: 'rb', eitaa: 'et' } as const;
+    const targetMedium = mediumMap[platform];
+    return text.replace(/https?:\/\/[^\s<>"']+/gi, (url) => {
+      return url.replace(/([?&]utm_medium=)[^&#\s]*/gi, `$1${targetMedium}`);
+    });
+  }
+
   public formatTextForChannel(text: string | undefined, channel: ChannelProfile, platform: 'bale' | 'rubika' | 'eitaa'): string {
     if (!text) return '';
 
@@ -98,6 +112,7 @@ export class Dispatcher {
       out = `${out.trim()}\n\n${footer.trim()}`;
     }
 
+    out = this.rewriteUtmForPlatform(out, platform);
     return out.trim();
   }
 
@@ -211,17 +226,25 @@ export class Dispatcher {
     const results: Record<string, PlatformResult> = {};
     const promises: Promise<void>[] = [];
 
-    // Caption determination
-    const baleCaption = perPlatformCaptions?.bale || this.formatTextForChannel(caption, channel, 'bale');
-    const rubikaCaption = perPlatformCaptions?.rubika || this.formatTextForChannel(caption, channel, 'rubika');
-    const eitaaCaption = perPlatformCaptions?.eitaa || this.formatTextForChannel(caption, channel, 'eitaa');
+    // Caption determination (ensure utm_medium is always rewritten per platform)
+    const baleCaption = perPlatformCaptions?.bale
+      ? this.rewriteUtmForPlatform(perPlatformCaptions.bale, 'bale')
+      : this.formatTextForChannel(caption, channel, 'bale');
+    const rubikaCaption = perPlatformCaptions?.rubika
+      ? this.rewriteUtmForPlatform(perPlatformCaptions.rubika, 'rubika')
+      : this.formatTextForChannel(caption, channel, 'rubika');
+    const eitaaCaption = perPlatformCaptions?.eitaa
+      ? this.rewriteUtmForPlatform(perPlatformCaptions.eitaa, 'eitaa')
+      : this.formatTextForChannel(caption, channel, 'eitaa');
 
     // 1. Bale
     if ((!onlyPlatform || onlyPlatform === 'bale') && baleService.isEnabled() && channel.bale_id) {
       promises.push((async () => {
         results.bale = await this.executeWithRetry('bale', async () => {
           if (mediaType === 'text') {
-            const text = perPlatformCaptions?.bale || this.formatTextForChannel(rawText, channel, 'bale');
+            const text = perPlatformCaptions?.bale
+              ? this.rewriteUtmForPlatform(perPlatformCaptions.bale, 'bale')
+              : this.formatTextForChannel(rawText, channel, 'bale');
             return await baleService.sendText(text, channel.bale_id);
           } else if (mediaPayload) {
             return await baleService.sendMedia(mediaType, mediaPayload, fileName, baleCaption, channel.bale_id);
@@ -240,7 +263,9 @@ export class Dispatcher {
       promises.push((async () => {
         results.rubika = await this.executeWithRetry('rubika', async () => {
           if (mediaType === 'text') {
-            const text = perPlatformCaptions?.rubika || this.formatTextForChannel(rawText, channel, 'rubika');
+            const text = perPlatformCaptions?.rubika
+              ? this.rewriteUtmForPlatform(perPlatformCaptions.rubika, 'rubika')
+              : this.formatTextForChannel(rawText, channel, 'rubika');
             return await rubikaService.sendText(text, channel.rubika_id);
           } else if (mediaPayload) {
             return await rubikaService.sendMedia(mediaType, mediaPayload, fileName, rubikaCaption, channel.rubika_id);
@@ -259,7 +284,9 @@ export class Dispatcher {
       promises.push((async () => {
         results.eitaa = await this.executeWithRetry('eitaa', async () => {
           if (mediaType === 'text') {
-            const text = perPlatformCaptions?.eitaa || this.formatTextForChannel(rawText, channel, 'eitaa');
+            const text = perPlatformCaptions?.eitaa
+              ? this.rewriteUtmForPlatform(perPlatformCaptions.eitaa, 'eitaa')
+              : this.formatTextForChannel(rawText, channel, 'eitaa');
             return await eitaaService.sendText(text, channel.eitaa_id!);
           } else if (mediaPayload) {
             return await eitaaService.sendMedia(mediaType, mediaPayload, fileName, eitaaCaption, channel.eitaa_id!);
@@ -288,9 +315,10 @@ export class Dispatcher {
       if (!res.success && !res.skipped) {
         hasFailure = true;
 
-        // Auto enqueue to Smart Retry Queue if enabled
+        // Auto enqueue to Smart Retry Queue (or save job for manual retry)
+        let retryJobId: number | undefined;
         if (config.settings.auto_retry_enabled) {
-          botDb.enqueueRetry({
+          retryJobId = botDb.enqueueRetry({
             channelId: channel.id,
             platform: plat as any,
             mediaType,
@@ -311,7 +339,8 @@ export class Dispatcher {
               error: res.error || 'خطای نامشخص در ارسال',
               mediaType,
               source,
-              attempts: res.attempts || 1
+              attempts: res.attempts || 1,
+              retryJobId
             });
           } catch (err) {
             console.error('[Dispatcher] Error triggering failure alert callback:', err);

@@ -184,7 +184,7 @@ export class ConfigManager {
     const clean = tgHandleOrId.toLowerCase().replace(/^@/, '').trim();
     return this.settings.channels.find(c => {
       const handleClean = c.telegram_id.toLowerCase().replace(/^@/, '').trim();
-      if (handleClean === clean) return true;
+      if (handleClean && handleClean === clean) return true;
       if (c.telegram_chat_id && String(c.telegram_chat_id).trim() === clean) return true;
       return false;
     });

@@ -79,6 +79,12 @@ export interface MediaGroupItem {
   caption?: string;
 }
 
+export interface DeliveredPromptMessage {
+  chatId: string | number;
+  messageId: number;
+  isMedia?: boolean;
+}
+
 export interface PendingApprovalPost {
   id: string;
   channelId: string;
@@ -101,6 +107,7 @@ export interface PendingApprovalPost {
   isAlbum?: boolean;
   albumItems?: MediaGroupItem[];
   aiEnhancedText?: string;
+  deliveredMessages?: DeliveredPromptMessage[];
   date?: number;
 }
 
@@ -164,6 +171,8 @@ export interface ChannelDayStats {
     eitaa: { success: number; failed: number; skipped: number; last_error?: string };
   };
   media_types: Record<string, number>;
+  post_ids?: string[];
+  bale_post_ids?: number[];
   consecutive_empty_days?: number;
 }
 

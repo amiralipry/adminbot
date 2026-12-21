@@ -10,8 +10,21 @@ export class GeminiService {
     'gemini-3.8-flash'
   ];
 
-  // Store conversation history per chat (last 10 turns per chatId)
+  // Store conversation history per chat (last 10 turns per chatId, capped at 50 chats)
   private chatHistories = new Map<string, Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>>();
+
+  private setChatHistory(
+    chatIdStr: string,
+    history: Array<{ role: 'user' | 'model'; parts: Array<{ text: string }> }>
+  ): void {
+    if (this.chatHistories.has(chatIdStr)) {
+      this.chatHistories.delete(chatIdStr);
+    } else if (this.chatHistories.size >= 50) {
+      const oldestKey = this.chatHistories.keys().next().value;
+      if (oldestKey !== undefined) this.chatHistories.delete(oldestKey);
+    }
+    this.chatHistories.set(chatIdStr, history.slice(-20));
+  }
 
   private constructor() {}
 
@@ -55,7 +68,7 @@ export class GeminiService {
     const p = this.getActiveProvider();
     if (p === 'gemini') return 'گوگل جمینای (اصلی)';
     if (p === 'gemini_backup') return 'گوگل جمینای (پشتیبان)';
-    if (p === 'gapgpt') return 'گپ جی‌پی‌تی (GPT-4o)';
+    if (p === 'gapgpt') return 'گپ جی‌پی‌تی (DeepSeek V4.1 Flash)';
     if (p === 'gapgpt_gemma') return 'گپ جما (Gemma 26B A4B)';
     if (p === 'gpt_6_luna') return 'اوپن‌ای‌آی لونا (GPT-6 Luna)';
     return 'خودکار هوشمند (Auto Failover)';
@@ -72,12 +85,12 @@ export class GeminiService {
     if (!key) return null;
 
     const models = preferredModel
-      ? [preferredModel, 'gapgpt-gemma-26b-a4b', 'gpt-4o-mini', 'gpt-4o']
-      : ['gapgpt-gemma-26b-a4b', 'gpt-4o-mini', 'gpt-4o'];
+      ? [preferredModel, 'gapgpt-deepseek-v4.1-flash', 'gpt-4o', 'gpt-4o-mini']
+      : ['gapgpt-deepseek-v4.1-flash', 'gpt-4o', 'gpt-4o-mini'];
 
-    for (const model of models) {
+    for (const model of [...new Set(models)]) {
       try {
-        const res = await fetch('https://api.gapgpt.app/v1/chat/completions', {
+        const res = await fetch('https://api.gapgpt.ir/v1/chat/completions', {
           method: 'POST',
           headers: {
             'Content-Type': 'application/json',
@@ -86,8 +99,8 @@ export class GeminiService {
           body: JSON.stringify({
             model,
             messages,
-            temperature: 0.8,
-            max_tokens: 1000
+            temperature: 0.5,
+            max_tokens: 1200
           }),
           signal: AbortSignal.timeout(30000)
         });
@@ -114,7 +127,7 @@ export class GeminiService {
     }
   ): Promise<string> {
     const basePrompt = config.settings.gemini_system_prompt ||
-      'نام شما «ادمین سیکاپ» است. شما هوش مصنوعی دستیار صمیمی و خودمانی در گروه سیکاپ هستید. پاسخ‌ها را بسیار کوتاه، طبیعی و در ۱ الی ۳ خط بدهید. اصلاً وظایف، فلسفه حضور، شعارها یا کانال‌ها را در پیام‌ها تکرار نکنید مگر اینکه دقیقاً سوال شده باشد.';
+      'نام شما «ادمین سیکاپ» است. شما دستیار هوشمند، دقیق و خوش‌برخورد در گروه سیکاپ هستید. به فارسی روان، دقیق و کاربردی پاسخ دهید؛ اگر سوال ساده یا محاوره‌ای بود کوتاه (۱ تا ۳ خط) و طبیعی جواب دهید، و اگر درخواست تخصصی، تحلیلی یا ویرایش متن بود کامل و دقیق انجام دهید. اصلاً وظایف، فلسفه حضور یا لیست کانال‌ها را تکرار نکنید مگر اینکه مستقیم سوال شده باشد.';
 
     let promptText = userMessage.trim();
     const contextPrefixes: string[] = [];
@@ -139,9 +152,9 @@ export class GeminiService {
     const history = this.chatHistories.get(chatIdStr) || [];
     const provider = this.getActiveProvider();
 
-    // 1. If provider is explicitly set to GapGPT models (GPT-4o, Gemma, or GPT-6 Luna)
+    // 1. If provider is explicitly set to GapGPT models (DeepSeek V4.1 Flash, Gemma, or GPT-6 Luna)
     if (provider === 'gapgpt' || provider === 'gapgpt_gemma' || provider === 'gpt_6_luna') {
-      let preferredModel = 'gpt-4o-mini';
+      let preferredModel = 'gapgpt-deepseek-v4.1-flash';
       if (provider === 'gapgpt_gemma') preferredModel = 'gapgpt-gemma-26b-a4b';
       else if (provider === 'gpt_6_luna') preferredModel = 'gpt-6-luna';
 
@@ -160,7 +173,7 @@ export class GeminiService {
           role: 'model' as const,
           parts: [{ text: gapGptReply }]
         }];
-        this.chatHistories.set(chatIdStr, newHistory.slice(-20));
+        this.setChatHistory(chatIdStr, newHistory);
         return gapGptReply;
       }
       console.warn(`[GeminiService] ${provider} failed, falling back to Gemini...`);
@@ -225,7 +238,7 @@ export class GeminiService {
               role: 'model' as const,
               parts: [{ text: replyText }]
             }];
-            this.chatHistories.set(chatIdStr, newHistory.slice(-20));
+            this.setChatHistory(chatIdStr, newHistory);
 
             return replyText;
           }
@@ -257,7 +270,7 @@ export class GeminiService {
           role: 'model' as const,
           parts: [{ text: gapGptReply }]
         }];
-        this.chatHistories.set(chatIdStr, newHistory.slice(-20));
+        this.setChatHistory(chatIdStr, newHistory);
         return gapGptReply;
       }
     }

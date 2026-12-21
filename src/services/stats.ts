@@ -182,7 +182,7 @@ export class StatsManager {
     mediaType?: string;
     postId?: string;
   }): void {
-    const { channel, mediaType = 'text' } = params;
+    const { channel, mediaType = 'text', postId } = params;
     const { dateKey, jalaliDate } = this.getTehranInfo();
 
     const dayRecord = this.getDayStats(dateKey);
@@ -201,9 +201,18 @@ export class StatsManager {
           eitaa: { success: 0, failed: 0, skipped: 0 }
         },
         media_types: {},
+        post_ids: [],
         consecutive_empty_days: 0
       };
       dayRecord.channels[channel.id] = chStats;
+    }
+
+    chStats.post_ids = chStats.post_ids || [];
+    if (postId && chStats.post_ids.includes(postId)) {
+      return;
+    }
+    if (postId) {
+      chStats.post_ids.push(postId);
     }
 
     chStats.total_posts += 1;
@@ -220,6 +229,49 @@ export class StatsManager {
 
     this.save();
     console.log(`[Stats] Content published on Telegram channel "${channel.title}". Today's posts: ${chStats.total_posts}`);
+  }
+
+  /**
+   * Records a real post observed in a Bale channel (via Bale getUpdates monitor)
+   * without affecting Telegram post counts.
+   */
+  public recordBaleLivePost(channelId: string, dateKey: string, messageId?: number): void {
+    const channel = config.settings.channels.find(c => c.id === channelId);
+    if (!channel) return;
+
+    const { jalaliDate } = this.getTehranInfo();
+    const dayRecord = this.getDayStats(dateKey);
+    if (!dayRecord.jalali_date) dayRecord.jalali_date = jalaliDate;
+
+    let chStats = dayRecord.channels[channel.id];
+    if (!chStats) {
+      chStats = {
+        channel_id: channel.id,
+        channel_title: channel.title,
+        telegram_id: channel.telegram_id,
+        total_posts: 0,
+        platforms: {
+          bale: { success: 0, failed: 0, skipped: 0 },
+          rubika: { success: 0, failed: 0, skipped: 0 },
+          eitaa: { success: 0, failed: 0, skipped: 0 }
+        },
+        media_types: {},
+        post_ids: [],
+        bale_post_ids: [],
+        consecutive_empty_days: 0
+      };
+      dayRecord.channels[channel.id] = chStats;
+    }
+
+    chStats.bale_post_ids = chStats.bale_post_ids || [];
+    if (messageId && messageId > 0) {
+      if (chStats.bale_post_ids.includes(messageId)) return;
+      chStats.bale_post_ids.push(messageId);
+    }
+
+    chStats.platforms.bale.success += 1;
+    this.save();
+    console.log(`[Stats] Recorded live Bale post (msg_id=${messageId || '?'}) for "${channel.title}" on ${dateKey}`);
   }
 
   /**
@@ -339,8 +391,8 @@ export class StatsManager {
     const stats = dayStats.channels[channel.id];
     let hasPost = (stats ? stats.total_posts : 0) > 0;
 
-    // If bot was offline or hasn't recorded a post today yet, check public channel feed!
-    if (!hasPost && channel.telegram_id && !channel.telegram_id.startsWith('-')) {
+    // For public @username channels, always verify against live t.me/s/ feed so deleted posts are not counted.
+    if (channel.telegram_id && !channel.telegram_id.startsWith('-')) {
       const handle = channel.telegram_id.replace(/^@/, '').trim();
       if (handle) {
         try {
@@ -352,8 +404,15 @@ export class StatsManager {
           if (res.ok) {
             accessible = true; // Confirmed accessible
             const html = await res.text();
-            // Find all datetime="..." in page
+            const postIdsInFeed = new Set<number>();
+            for (const pm of html.matchAll(/data-post="[^/]+\/(\d+)"/g)) {
+              const num = Number(pm[1]);
+              if (!isNaN(num)) postIdsInFeed.add(num);
+            }
+
             const matches = [...html.matchAll(/datetime="([^"]+)"/g)];
+            let foundLivePostToday = false;
+            let liveTodayDt = '';
             for (const m of matches) {
               const dtIso = m[1]; // e.g. "2026-10-13T11:30:48+00:00"
               if (!dtIso) continue;
@@ -361,15 +420,46 @@ export class StatsManager {
               if (!isNaN(postDate.getTime())) {
                 const { dateKey: postDateKey } = this.getTehranInfo(postDate);
                 if (postDateKey === todayKey) {
-                  hasPost = true;
-                  // Retroactively record post so daily stats file is also synchronized
-                  this.recordChannelPost({
-                    channel,
-                    mediaType: 'text',
-                    postId: `scraped_${dtIso}`
-                  });
+                  foundLivePostToday = true;
+                  liveTodayDt = dtIso;
                   break;
                 }
+              }
+            }
+
+            if (foundLivePostToday) {
+              hasPost = true;
+              if (!stats || stats.total_posts === 0) {
+                this.recordChannelPost({
+                  channel,
+                  mediaType: 'text',
+                  postId: `scraped_${liveTodayDt}`
+                });
+              } else if (postIdsInFeed.size > 0 && stats.post_ids && stats.post_ids.length > 0) {
+                // Remove any numeric postIds within the visible feed window that were deleted
+                const minVisibleId = Math.min(...postIdsInFeed);
+                const beforeCount = stats.post_ids.length;
+                stats.post_ids = stats.post_ids.filter(pid => {
+                  const num = Number(pid);
+                  if (isNaN(num) || num < minVisibleId) return true;
+                  return postIdsInFeed.has(num);
+                });
+                const removed = beforeCount - stats.post_ids.length;
+                if (removed > 0) {
+                  stats.total_posts = Math.max(1, stats.total_posts - removed);
+                  dayStats.total_posts = Math.max(0, dayStats.total_posts - removed);
+                  this.save();
+                }
+              }
+            } else if (matches.length > 0) {
+              // Feed loaded with posts, and NONE of them are from today -> any recorded posts today were deleted
+              hasPost = false;
+              if (stats && stats.total_posts > 0) {
+                dayStats.total_posts = Math.max(0, dayStats.total_posts - stats.total_posts);
+                stats.total_posts = 0;
+                stats.post_ids = [];
+                this.save();
+                console.log(`[Stats] Synced deleted posts for "${channel.title}": 0 live posts today.`);
               }
             }
           }
@@ -380,6 +470,53 @@ export class StatsManager {
     }
 
     return { accessible, hasPost };
+  }
+
+  /**
+   * Checks if bot has access to a Bale channel and whether a post was published today
+   * using Bale Bot API getChat + recent getUpdates.
+   */
+  public async checkBaleChannelStatus(channel: ChannelProfile, todayKey: string): Promise<{ accessible: boolean; hasPost: boolean }> {
+    const { baleService } = await import('./bale');
+    if (!channel.bale_id || !config.settings.enable_bale || !config.settings.bale_bot_token) {
+      return { accessible: false, hasPost: false };
+    }
+
+    // Flush latest Bale updates into stats first
+    await baleService.pollChannelUpdates();
+
+    const chatInfo = await baleService.getChat(channel.bale_id);
+    if (!chatInfo.ok || !chatInfo.result) {
+      return { accessible: false, hasPost: false };
+    }
+
+    const dayStats = this.getDayStats(todayKey);
+    const chStats = dayStats.channels[channel.id];
+    let hasPost = ((chStats?.platforms.bale?.success || 0) > 0) || ((chStats?.bale_post_ids?.length || 0) > 0);
+
+    if (!hasPost) {
+      const chatId = chatInfo.result.id;
+      const handleLower = channel.bale_id.replace(/^@/, '').trim().toLowerCase();
+      const updates = await baleService.getRecentUpdates();
+
+      for (const u of updates) {
+        const post = baleService.extractRealChannelPost(u);
+        if (!post) continue;
+        const postChatId = post.chat.id;
+        const postUsername = (post.chat.username || '').toLowerCase();
+        if (postChatId === chatId || (handleLower && postUsername === handleLower)) {
+          if (post.date) {
+            const { dateKey } = this.getTehranInfo(new Date(post.date * 1000));
+            if (dateKey === todayKey) {
+              hasPost = true;
+              break;
+            }
+          }
+        }
+      }
+    }
+
+    return { accessible: true, hasPost };
   }
 
   /**
@@ -395,10 +532,9 @@ export class StatsManager {
     for (const ch of config.settings.channels) {
       if (!ch.is_active) continue;
 
-      const stats = dayStats.channels[ch.id];
       const chLines: string[] = [];
 
-      // 1. Telegram
+      // 1. Telegram (verify live channel first so deleted posts are excluded)
       if (ch.telegram_id) {
         const status = await this.checkTelegramChannelStatus(ch, key);
         if (!status.accessible) {
@@ -408,15 +544,28 @@ export class StatsManager {
         }
       }
 
+      const stats = dayStats.channels[ch.id];
+
       // 2. Bale
       if (ch.bale_id) {
         if (!config.settings.enable_bale || !config.settings.bale_bot_token) {
           chLines.push(`◀️بله ${ch.title} ⚠️ (دسترسی ندارم)`);
         } else {
           const baleSuccess = (stats?.platforms.bale?.success || 0) > 0;
-          const hasTg = (stats?.total_posts || 0) > 0;
-          const icon = baleSuccess ? '✅' : (hasTg && stats?.platforms.bale?.failed ? '❌' : (hasTg ? '✅' : '❌'));
-          chLines.push(`◀️بله ${ch.title} ${icon}`);
+          if (baleSuccess) {
+            chLines.push(`◀️بله ${ch.title} ✅`);
+          } else {
+            const baleStatus = await this.checkBaleChannelStatus(ch, key);
+            if (!baleStatus.accessible) {
+              chLines.push(`◀️بله ${ch.title} ⚠️ (دسترسی ندارم)`);
+            } else if (baleStatus.hasPost) {
+              chLines.push(`◀️بله ${ch.title} ✅`);
+            } else {
+              const hasTg = (stats?.total_posts || 0) > 0;
+              const icon = (hasTg && !stats?.platforms.bale?.failed) ? '✅' : '❌';
+              chLines.push(`◀️بله ${ch.title} ${icon}`);
+            }
+          }
         }
       }
 

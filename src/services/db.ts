@@ -98,6 +98,15 @@ export class BotDatabase {
       );
     `);
 
+    // 5b. Pending Sub-Brand PV Prompts
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS pending_subbrands (
+        id TEXT PRIMARY KEY,
+        data_json TEXT NOT NULL,
+        created_at INTEGER
+      );
+    `);
+
     // 6. Smart Retry Queue
     this.db.exec(`
       CREATE TABLE IF NOT EXISTS retry_queue (
@@ -440,6 +449,74 @@ export class BotDatabase {
       status: r.status,
       created_at: r.created_at
     }));
+  }
+
+  public getRetryJobById(id: number): RetryJob | null {
+    const r = this.db.query(`SELECT * FROM retry_queue WHERE id = ?`).get(id) as any;
+    if (!r) return null;
+    return {
+      id: r.id,
+      channel_id: r.channel_id,
+      platform: r.platform,
+      media_type: r.media_type,
+      raw_text: r.raw_text,
+      caption: r.caption,
+      file_path: r.file_path,
+      file_name: r.file_name,
+      attempts: r.attempts,
+      max_attempts: r.max_attempts,
+      next_retry_at: r.next_retry_at,
+      last_error: r.last_error,
+      status: r.status,
+      created_at: r.created_at
+    };
+  }
+
+  public hasOtherPendingRetryWithFile(filePath: string, excludeJobId: number): boolean {
+    const row = this.db
+      .query(`SELECT 1 FROM retry_queue WHERE status = 'pending' AND file_path = ? AND id != ? LIMIT 1`)
+      .get(filePath, excludeJobId);
+    return Boolean(row);
+  }
+
+  public saveSubBrandPending(id: string, data: any, createdAt: number): void {
+    this.db
+      .prepare('INSERT OR REPLACE INTO pending_subbrands (id, data_json, created_at) VALUES (?, ?, ?)')
+      .run(id, JSON.stringify(data), createdAt);
+  }
+
+  public getSubBrandPending(id: string): any | null {
+    const row = this.db.query('SELECT data_json FROM pending_subbrands WHERE id = ?').get(id) as any;
+    if (!row) return null;
+    try {
+      return JSON.parse(row.data_json);
+    } catch {
+      return null;
+    }
+  }
+
+  public deleteSubBrandPending(id: string): void {
+    this.db.prepare('DELETE FROM pending_subbrands WHERE id = ?').run(id);
+  }
+
+  /**
+   * Prunes expired approvals, old retry jobs/history, and checkpoints SQLite WAL
+   * to keep disk and memory usage minimal.
+   */
+  public runMaintenance(maxApprovalAgeHours = 24): void {
+    try {
+      const approvalCutoff = Date.now() - maxApprovalAgeHours * 3600_000;
+      const retryCutoff = new Date(Date.now() - 7 * 24 * 3600_000).toISOString();
+      const historyCutoff = new Date(Date.now() - 30 * 24 * 3600_000).toISOString();
+
+      this.db.prepare('DELETE FROM pending_approvals WHERE created_at < ?').run(approvalCutoff);
+      this.db.prepare('DELETE FROM pending_subbrands WHERE created_at < ?').run(approvalCutoff);
+      this.db.prepare("DELETE FROM retry_queue WHERE status != 'pending' AND created_at < ?").run(retryCutoff);
+      this.db.prepare('DELETE FROM posts_history WHERE timestamp < ?').run(historyCutoff);
+      this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
+    } catch (err) {
+      console.warn('[DB] Maintenance error:', err);
+    }
   }
 }
 

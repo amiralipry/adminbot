@@ -91,9 +91,10 @@ export class DailyReportScheduler {
     const reportHtml = await statsService.generateReportHtml();
 
     try {
-      await telegramBot.bot.api.sendMessage(chatId, reportHtml, {
+      const sentMsg = await telegramBot.bot.api.sendMessage(chatId, reportHtml, {
         parse_mode: 'HTML'
       });
+      console.log(`[Scheduler] Sent daily report message_id=${sentMsg.message_id} to chat ${chatId}`);
       return { success: true, message: 'گزارش روزانه با موفقیت به گروه ارسال شد.' };
     } catch (err: any) {
       const errMsg = err?.message || String(err);
