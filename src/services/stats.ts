@@ -427,6 +427,16 @@ export class StatsManager {
               }
             }
 
+            const maxVisibleId = postIdsInFeed.size > 0 ? Math.max(...postIdsInFeed) : 0;
+            const minVisibleId = postIdsInFeed.size > 0 ? Math.min(...postIdsInFeed) : 0;
+            const hasNewerRecordedPost = Boolean(
+              maxVisibleId > 0 &&
+              stats?.post_ids?.some(pid => {
+                const num = Number(pid);
+                return !isNaN(num) && num > maxVisibleId;
+              })
+            );
+
             if (foundLivePostToday) {
               hasPost = true;
               if (!stats || stats.total_posts === 0) {
@@ -436,12 +446,11 @@ export class StatsManager {
                   postId: `scraped_${liveTodayDt}`
                 });
               } else if (postIdsInFeed.size > 0 && stats.post_ids && stats.post_ids.length > 0) {
-                // Remove any numeric postIds within the visible feed window that were deleted
-                const minVisibleId = Math.min(...postIdsInFeed);
+                // Remove any numeric postIds within the visible feed window [minVisibleId, maxVisibleId] that were deleted
                 const beforeCount = stats.post_ids.length;
                 stats.post_ids = stats.post_ids.filter(pid => {
                   const num = Number(pid);
-                  if (isNaN(num) || num < minVisibleId) return true;
+                  if (isNaN(num) || num < minVisibleId || num > maxVisibleId) return true;
                   return postIdsInFeed.has(num);
                 });
                 const removed = beforeCount - stats.post_ids.length;
@@ -451,8 +460,8 @@ export class StatsManager {
                   this.save();
                 }
               }
-            } else if (matches.length > 0) {
-              // Feed loaded with posts, and NONE of them are from today -> any recorded posts today were deleted
+            } else if (matches.length > 0 && !hasNewerRecordedPost) {
+              // Feed loaded and caught up past our recorded postIds, and NONE are from today -> deleted
               hasPost = false;
               if (stats && stats.total_posts > 0) {
                 dayStats.total_posts = Math.max(0, dayStats.total_posts - stats.total_posts);
@@ -558,12 +567,8 @@ export class StatsManager {
             const baleStatus = await this.checkBaleChannelStatus(ch, key);
             if (!baleStatus.accessible) {
               chLines.push(`◀️بله ${ch.title} ⚠️ (دسترسی ندارم)`);
-            } else if (baleStatus.hasPost) {
-              chLines.push(`◀️بله ${ch.title} ✅`);
             } else {
-              const hasTg = (stats?.total_posts || 0) > 0;
-              const icon = (hasTg && !stats?.platforms.bale?.failed) ? '✅' : '❌';
-              chLines.push(`◀️بله ${ch.title} ${icon}`);
+              chLines.push(`◀️بله ${ch.title} ${baleStatus.hasPost ? '✅' : '❌'}`);
             }
           }
         }
@@ -575,21 +580,17 @@ export class StatsManager {
           chLines.push(`◀️روبیکا ${ch.title} ⚠️ (دسترسی ندارم)`);
         } else {
           const rubikaSuccess = (stats?.platforms.rubika?.success || 0) > 0;
-          const hasTg = (stats?.total_posts || 0) > 0;
-          const icon = rubikaSuccess ? '✅' : (hasTg && stats?.platforms.rubika?.failed ? '❌' : (hasTg ? '✅' : '❌'));
-          chLines.push(`◀️روبیکا ${ch.title} ${icon}`);
+          chLines.push(`◀️روبیکا ${ch.title} ${rubikaSuccess ? '✅' : '❌'}`);
         }
       }
 
       // 4. Eitaa (if configured)
       if (ch.eitaa_id) {
-        if (!config.settings.enable_eitaa || !config.settings.eitaa_token) {
+        if (!config.settings.enable_eitaa || !(ch.eitaa_token || config.settings.eitaa_token)) {
           chLines.push(`◀️ایتا ${ch.title} ⚠️ (دسترسی ندارم)`);
         } else {
           const eitaaSuccess = (stats?.platforms.eitaa?.success || 0) > 0;
-          const hasTg = (stats?.total_posts || 0) > 0;
-          const icon = eitaaSuccess ? '✅' : (hasTg && stats?.platforms.eitaa?.failed ? '❌' : (hasTg ? '✅' : '❌'));
-          chLines.push(`◀️ایتا ${ch.title} ${icon}`);
+          chLines.push(`◀️ایتا ${ch.title} ${eitaaSuccess ? '✅' : '❌'}`);
         }
       }
 

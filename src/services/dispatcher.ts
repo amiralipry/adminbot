@@ -165,6 +165,59 @@ export class Dispatcher {
     return lastResult;
   }
 
+  /**
+   * Computes a deterministic SHA-256 fingerprint for post content (text/caption + media bytes)
+   * to prevent accidental duplicate publishing to the same channel.
+   */
+  public async computeContentHash(params: {
+    mediaType: string;
+    rawText?: string;
+    caption?: string;
+    perPlatformCaptions?: { bale?: string; rubika?: string; eitaa?: string };
+    fileData?: Blob | Uint8Array | ArrayBuffer;
+    filePath?: string;
+    fileName?: string;
+  }): Promise<string> {
+    const hasher = new Bun.CryptoHasher('sha256');
+    hasher.update(params.mediaType || 'text');
+    hasher.update('\0');
+
+    const normalizedText = (params.rawText || params.caption || '').trim().replace(/\s+/g, ' ');
+    hasher.update(normalizedText);
+    hasher.update('\0');
+
+    if (params.perPlatformCaptions) {
+      const p = params.perPlatformCaptions;
+      const combined = [p.bale || '', p.rubika || '', p.eitaa || '']
+        .map(s => s.trim().replace(/\s+/g, ' '))
+        .join('|');
+      hasher.update(combined);
+      hasher.update('\0');
+    }
+
+    if (params.fileData) {
+      if (params.fileData instanceof Blob) {
+        const buf = await params.fileData.arrayBuffer();
+        hasher.update(new Uint8Array(buf));
+      } else if (params.fileData instanceof ArrayBuffer) {
+        hasher.update(new Uint8Array(params.fileData));
+      } else {
+        hasher.update(params.fileData);
+      }
+    } else if (params.filePath && existsSync(params.filePath)) {
+      try {
+        const buf = await Bun.file(params.filePath).arrayBuffer();
+        hasher.update(new Uint8Array(buf));
+      } catch {
+        if (params.fileName) hasher.update(params.fileName);
+      }
+    } else if (params.fileName && params.mediaType !== 'text') {
+      hasher.update(params.fileName);
+    }
+
+    return hasher.digest('hex');
+  }
+
   public async broadcastForChannel(params: {
     channel: ChannelProfile;
     mediaType?: string;
@@ -182,6 +235,7 @@ export class Dispatcher {
     postId?: string;
     keepTempFile?: boolean;
     onlyPlatform?: 'bale' | 'rubika' | 'eitaa';
+    skipDedup?: boolean;
   }): Promise<Record<string, PlatformResult>> {
     let {
       channel,
@@ -195,7 +249,8 @@ export class Dispatcher {
       source = 'Telegram',
       postId = 'post',
       keepTempFile = false,
-      onlyPlatform
+      onlyPlatform,
+      skipDedup = false
     } = params;
 
     if (config.settings.is_paused) {
@@ -216,6 +271,31 @@ export class Dispatcher {
       };
       statsService.recordPlatformResults({ channel, mediaType, results: skippedRes });
       return skippedRes;
+    }
+
+    // Duplicate content detection in the main publishing path
+    const shouldCheckDedup = !skipDedup && !onlyPlatform && config.settings.dedup_enabled !== false;
+    let contentHash: string | null = null;
+    if (shouldCheckDedup) {
+      contentHash = await this.computeContentHash({
+        mediaType,
+        rawText,
+        caption,
+        perPlatformCaptions,
+        fileData,
+        filePath,
+        fileName
+      });
+      const windowMs = (config.settings.dedup_window_hours ?? 24) * 3600_000;
+      if (botDb.isDuplicateContent(channel.id, contentHash, windowMs)) {
+        console.warn(`[Dispatcher] ⚠️ Duplicate content detected for "${channel.title}" (hash=${contentHash.slice(0, 12)}...). Skipping broadcast.`);
+        const dupMsg = 'محتوای تکراری در بازه زمانی مجاز تشخیص داده شد.';
+        return {
+          bale: { success: false, skipped: true, duplicate: true, platform: 'bale', error: dupMsg },
+          rubika: { success: false, skipped: true, duplicate: true, platform: 'rubika', error: dupMsg },
+          eitaa: { success: false, skipped: true, duplicate: true, platform: 'eitaa', error: dupMsg }
+        };
+      }
     }
 
     // Determine payload source (Stream Bun.file from disk if filePath provided, else fileData in memory)
@@ -280,16 +360,16 @@ export class Dispatcher {
     }
 
     // 3. Eitaa
-    if ((!onlyPlatform || onlyPlatform === 'eitaa') && eitaaService.isEnabled() && channel.eitaa_id && eitaaService.isConfigured()) {
+    if ((!onlyPlatform || onlyPlatform === 'eitaa') && eitaaService.isEnabled() && channel.eitaa_id && eitaaService.isConfigured(channel.eitaa_token)) {
       promises.push((async () => {
         results.eitaa = await this.executeWithRetry('eitaa', async () => {
           if (mediaType === 'text') {
             const text = perPlatformCaptions?.eitaa
               ? this.rewriteUtmForPlatform(perPlatformCaptions.eitaa, 'eitaa')
               : this.formatTextForChannel(rawText, channel, 'eitaa');
-            return await eitaaService.sendText(text, channel.eitaa_id!);
+            return await eitaaService.sendText(text, channel.eitaa_id!, channel.eitaa_token);
           } else if (mediaPayload) {
-            return await eitaaService.sendMedia(mediaType, mediaPayload, fileName, eitaaCaption, channel.eitaa_id!);
+            return await eitaaService.sendMedia(mediaType, mediaPayload, fileName, eitaaCaption, channel.eitaa_id!, channel.eitaa_token);
           }
           return { success: false, platform: 'eitaa', error: 'داده‌ای برای ارسال یافت نشد' };
         });
@@ -301,6 +381,11 @@ export class Dispatcher {
     }
 
     await Promise.allSettled(promises);
+
+    // Record content hash only if at least one platform actually succeeded
+    if (contentHash && Object.values(results).some(r => r.success)) {
+      botDb.recordPublishedContent(channel.id, contentHash, postId);
+    }
 
     // Record to daily statistics
     statsService.recordPlatformResults({
@@ -396,15 +481,43 @@ export class Dispatcher {
     source?: string;
     postId?: string;
     onlyPlatform?: 'bale' | 'rubika' | 'eitaa';
+    skipDedup?: boolean;
   }): Promise<Record<string, PlatformResult>> {
-    const { channel, items, caption = '', perPlatformCaptions, source = 'Telegram', postId = 'album', onlyPlatform } = params;
+    const { channel, items, caption = '', perPlatformCaptions, source = 'Telegram', postId = 'album', onlyPlatform, skipDedup = false } = params;
     console.log(`[Dispatcher] 📸 Broadcasting Media Group Album (${items.length} items) to "${channel.title}"${onlyPlatform ? ` [Only: ${onlyPlatform}]` : ''}`);
+
+    let albumHash: string | null = null;
+    if (!skipDedup && !onlyPlatform && config.settings.dedup_enabled !== false) {
+      const hasher = new Bun.CryptoHasher('sha256');
+      hasher.update('album\0');
+      hasher.update((caption || '').trim().replace(/\s+/g, ' '));
+      hasher.update('\0');
+      for (const it of items) {
+        hasher.update(await this.computeContentHash({
+          mediaType: it.mediaType,
+          filePath: it.filePath,
+          fileName: it.fileName
+        }));
+      }
+      albumHash = hasher.digest('hex');
+      const windowMs = (config.settings.dedup_window_hours ?? 24) * 3600_000;
+      if (botDb.isDuplicateContent(channel.id, albumHash, windowMs)) {
+        console.warn(`[Dispatcher] ⚠️ Duplicate album detected for "${channel.title}". Skipping broadcast.`);
+        const dupMsg = 'محتوای تکراری در بازه زمانی مجاز تشخیص داده شد.';
+        return {
+          bale: { success: false, skipped: true, duplicate: true, platform: 'bale', error: dupMsg },
+          rubika: { success: false, skipped: true, duplicate: true, platform: 'rubika', error: dupMsg },
+          eitaa: { success: false, skipped: true, duplicate: true, platform: 'eitaa', error: dupMsg }
+        };
+      }
+    }
 
     const aggregatedResults: Record<string, PlatformResult> = {
       bale: { success: true, platform: 'bale' },
       rubika: { success: true, platform: 'rubika' },
       eitaa: { success: true, platform: 'eitaa' }
     };
+    let anySucceeded = false;
 
     for (let i = 0; i < items.length; i++) {
       const item = items[i];
@@ -422,10 +535,12 @@ export class Dispatcher {
         perPlatformCaptions: itemPerPlatformCaptions,
         source,
         postId: `${postId}_${i + 1}`,
-        onlyPlatform
+        onlyPlatform,
+        skipDedup: true
       });
 
       for (const [p, r] of Object.entries(res)) {
+        if (r.success) anySucceeded = true;
         if (!r.success && !r.skipped) {
           aggregatedResults[p] = r;
         }
@@ -435,6 +550,10 @@ export class Dispatcher {
       if (i < items.length - 1) {
         await new Promise(r => setTimeout(r, 1200));
       }
+    }
+
+    if (albumHash && anySucceeded) {
+      botDb.recordPublishedContent(channel.id, albumHash, postId);
     }
 
     return aggregatedResults;

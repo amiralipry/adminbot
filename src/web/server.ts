@@ -11,6 +11,8 @@ import { dailyReportScheduler } from '../services/scheduler';
 import { botDb } from '../services/db';
 import { retryQueue } from '../services/retryQueue';
 import { eventBus } from '../services/eventBus';
+import { postScheduler } from '../services/postScheduler';
+import type { ScheduledPost } from '../types';
 
 const BASE_DIR = process.cwd();
 const STATIC_DIR = join(BASE_DIR, 'web', 'static');
@@ -43,15 +45,45 @@ function isAuthenticated(req: Request): boolean {
   return false;
 }
 
-export function startWebServer(): void {
-  const host = process.env.WEB_HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : (config.settings.web_host || '0.0.0.0'));
-  const port = Number(process.env.PORT) || config.settings.web_port || 5000;
+function inferMediaType(fileName: string): string {
+  const ext = fileName.split('.').pop()?.toLowerCase() || '';
+  if (['jpg', 'jpeg', 'png', 'webp'].includes(ext)) return 'photo';
+  if (['mp4', 'mov', 'mkv'].includes(ext)) return 'video';
+  if (['mp3', 'wav', 'm4a', 'ogg'].includes(ext)) return 'audio';
+  return 'document';
+}
 
-  Bun.serve({
-    port,
-    hostname: host,
-    idleTimeout: 60,
-    async fetch(req) {
+function sanitizeScheduledPost(post: ScheduledPost) {
+  const { fileData, ...rest } = post;
+  return {
+    ...rest,
+    has_file: Boolean(fileData || post.fileId)
+  };
+}
+
+function parseScheduledTime(rawTime: unknown, delayMinutes?: unknown): number | null {
+  if (delayMinutes !== undefined && delayMinutes !== null && String(delayMinutes).trim() !== '') {
+    const mins = Number(delayMinutes);
+    if (Number.isFinite(mins) && mins > 0) {
+      return Date.now() + mins * 60_000;
+    }
+  }
+  if (rawTime === undefined || rawTime === null || String(rawTime).trim() === '') {
+    return null;
+  }
+  if (typeof rawTime === 'number' && Number.isFinite(rawTime)) {
+    return rawTime < 1e12 ? rawTime * 1000 : rawTime;
+  }
+  const str = String(rawTime).trim();
+  if (/^\d+$/.test(str)) {
+    const num = Number(str);
+    return num < 1e12 ? num * 1000 : num;
+  }
+  const parsed = Date.parse(str);
+  return Number.isNaN(parsed) ? null : parsed;
+}
+
+export async function handleWebRequest(req: Request, port = Number(process.env.PORT) || config.settings.web_port || 5000): Promise<Response> {
       const url = new URL(req.url);
       const path = url.pathname;
 
@@ -395,11 +427,7 @@ export function startWebServer(): void {
 
           if (file && file.size > 0) {
             const buffer = await file.arrayBuffer();
-            const ext = file.name.split('.').pop()?.toLowerCase();
-            let mediaType = 'document';
-            if (['jpg', 'jpeg', 'png', 'webp'].includes(ext || '')) mediaType = 'photo';
-            else if (['mp4', 'mov', 'mkv'].includes(ext || '')) mediaType = 'video';
-            else if (['mp3', 'wav', 'm4a'].includes(ext || '')) mediaType = 'audio';
+            const mediaType = inferMediaType(file.name);
 
             const results = await dispatcher.broadcastForChannel({
               channel,
@@ -407,7 +435,8 @@ export function startWebServer(): void {
               fileData: buffer,
               fileName: file.name,
               caption: text,
-              source: 'Web Test'
+              source: 'Web Test',
+              skipDedup: true
             });
             return Response.json({ success: true, results });
           } else {
@@ -418,7 +447,8 @@ export function startWebServer(): void {
               channel,
               mediaType: 'text',
               rawText: text,
-              source: 'Web Test'
+              source: 'Web Test',
+              skipDedup: true
             });
             return Response.json({ success: true, results });
           }
@@ -450,11 +480,7 @@ export function startWebServer(): void {
           if (file && file.size > 0) {
             fileBuffer = await file.arrayBuffer();
             fileName = file.name;
-            const ext = file.name.split('.').pop()?.toLowerCase();
-            if (['jpg', 'jpeg', 'png', 'webp'].includes(ext || '')) mediaType = 'photo';
-            else if (['mp4', 'mov', 'mkv'].includes(ext || '')) mediaType = 'video';
-            else if (['mp3', 'wav', 'm4a', 'ogg'].includes(ext || '')) mediaType = 'audio';
-            else mediaType = 'document';
+            mediaType = inferMediaType(file.name);
           } else if (!text.trim()) {
             return Response.json({ success: false, error: 'متن یا فایل ارسالی نمی‌تواند خالی باشد.' }, { status: 400 });
           }
@@ -462,12 +488,7 @@ export function startWebServer(): void {
           const dispatchResults: Record<string, any> = {};
 
           for (const ch of targetChannels) {
-            statsService.recordChannelPost({
-              channel: ch,
-              mediaType,
-              postId: `web_direct_${Date.now()}`
-            });
-
+            const postId = `web_direct_${Date.now()}`;
             const res = await dispatcher.broadcastForChannel({
               channel: ch,
               mediaType,
@@ -475,8 +496,17 @@ export function startWebServer(): void {
               fileName,
               rawText: text,
               caption: text,
+              postId,
               source: 'پنل وب (ارسال مستقیم)'
             });
+
+            if (Object.values(res).some(r => r.success)) {
+              statsService.recordChannelPost({
+                channel: ch,
+                mediaType,
+                postId
+              });
+            }
 
             dispatchResults[ch.title] = res;
           }
@@ -542,7 +572,218 @@ export function startWebServer(): void {
         }
       }
 
+      // 19. API Scheduled Posts Management
+      if (path === '/api/scheduled-posts' && req.method === 'GET') {
+        const statusFilter = url.searchParams.get('status');
+        const channelFilter = url.searchParams.get('channel_id');
+        const allPosts = postScheduler.getAllPosts();
+
+        const counts = {
+          total: allPosts.length,
+          pending: allPosts.filter(p => p.status === 'pending').length,
+          completed: allPosts.filter(p => p.status === 'completed').length,
+          partial: allPosts.filter(p => p.status === 'partial').length,
+          failed: allPosts.filter(p => p.status === 'failed').length,
+          cancelled: allPosts.filter(p => p.status === 'cancelled').length
+        };
+
+        let filtered = allPosts;
+        if (statusFilter) {
+          filtered = filtered.filter(p => p.status === statusFilter);
+        }
+        if (channelFilter) {
+          filtered = filtered.filter(p => p.targetChannelId === channelFilter);
+        }
+
+        return Response.json({
+          success: true,
+          counts,
+          posts: filtered.map(sanitizeScheduledPost)
+        });
+      }
+
+      if (path === '/api/scheduled-posts' && req.method === 'POST') {
+        try {
+          let targetChannelId = 'all';
+          let text = '';
+          let caption = '';
+          let scheduledTime: number | null = null;
+          let creatorUsername = 'web_admin';
+          let fileDataB64: string | undefined;
+          let fileName: string | undefined;
+          let mediaType = 'text';
+
+          const contentType = req.headers.get('content-type') || '';
+          if (contentType.includes('application/json')) {
+            const body = (await req.json()) as any;
+            targetChannelId = String(body?.target_channel_id || body?.channel_id || 'all').trim();
+            text = String(body?.raw_text ?? body?.text ?? '');
+            caption = String(body?.caption ?? body?.text ?? '');
+            scheduledTime = parseScheduledTime(body?.scheduled_time, body?.delay_minutes);
+            creatorUsername = String(body?.creator_username || 'web_admin');
+            if (body?.file_data) {
+              fileDataB64 = String(body.file_data);
+              fileName = body?.file_name ? String(body.file_name) : 'file';
+              mediaType = body?.media_type ? String(body.media_type) : inferMediaType(fileName);
+            }
+          } else {
+            const formData = await req.formData();
+            targetChannelId = String(formData.get('target_channel_id') || formData.get('channel_id') || 'all').trim();
+            text = String(formData.get('raw_text') || formData.get('text') || '');
+            caption = String(formData.get('caption') || formData.get('text') || '');
+            scheduledTime = parseScheduledTime(formData.get('scheduled_time'), formData.get('delay_minutes'));
+            creatorUsername = String(formData.get('creator_username') || 'web_admin');
+            const file = formData.get('file') as File | null;
+            if (file && file.size > 0) {
+              const buf = Buffer.from(await file.arrayBuffer());
+              fileDataB64 = buf.toString('base64');
+              fileName = file.name;
+              mediaType = inferMediaType(file.name);
+            }
+          }
+
+          if (targetChannelId !== 'all' && !config.settings.channels.some(c => c.id === targetChannelId)) {
+            return Response.json({ success: false, error: 'کانال مقصد نامعتبر است.' }, { status: 400 });
+          }
+
+          if (!scheduledTime || scheduledTime <= Date.now()) {
+            return Response.json({ success: false, error: 'زمان زمان‌بندی باید معتبر و در آینده باشد.' }, { status: 400 });
+          }
+
+          if (!fileDataB64 && !text.trim() && !caption.trim()) {
+            return Response.json({ success: false, error: 'متن یا فایل پست زمان‌بندی‌شده نمی‌تواند خالی باشد.' }, { status: 400 });
+          }
+
+          const created = postScheduler.addScheduledPost({
+            targetChannelId,
+            mediaType,
+            fileData: fileDataB64,
+            fileName,
+            caption: mediaType === 'text' ? undefined : caption,
+            rawText: mediaType === 'text' ? text : undefined,
+            source: 'پنل وب (زمان‌بندی)',
+            scheduledTime,
+            creatorUsername
+          });
+
+          return Response.json({ success: true, post: sanitizeScheduledPost(created) }, { status: 201 });
+        } catch (err: any) {
+          return Response.json({ success: false, error: err.message }, { status: 400 });
+        }
+      }
+
+      const schCancelMatch = path.match(/^\/api\/scheduled-posts\/([^/]+)\/cancel$/);
+      if (schCancelMatch && req.method === 'POST') {
+        const id = decodeURIComponent(schCancelMatch[1] || '');
+        const existing = postScheduler.getPostById(id);
+        if (!existing) {
+          return Response.json({ success: false, error: 'پست زمان‌بندی‌شده یافت نشد.' }, { status: 404 });
+        }
+        const ok = postScheduler.cancelScheduledPost(id);
+        if (!ok) {
+          return Response.json({ success: false, error: 'فقط پست‌های در انتظار (pending) قابل لغو هستند.' }, { status: 400 });
+        }
+        return Response.json({ success: true, post: sanitizeScheduledPost(existing) });
+      }
+
+      const schRunMatch = path.match(/^\/api\/scheduled-posts\/([^/]+)\/run-now$/);
+      if (schRunMatch && req.method === 'POST') {
+        const id = decodeURIComponent(schRunMatch[1] || '');
+        const existing = postScheduler.getPostById(id);
+        if (!existing) {
+          return Response.json({ success: false, error: 'پست زمان‌بندی‌شده یافت نشد.' }, { status: 404 });
+        }
+        if (existing.status !== 'pending') {
+          return Response.json({ success: false, error: 'فقط پست‌های در انتظار (pending) قابل اجرای فوری هستند.' }, { status: 400 });
+        }
+        const executed = await postScheduler.executeScheduledPost(existing);
+        return Response.json({ success: true, post: sanitizeScheduledPost(executed) });
+      }
+
+      const schItemMatch = path.match(/^\/api\/scheduled-posts\/([^/]+)$/);
+      if (schItemMatch) {
+        const id = decodeURIComponent(schItemMatch[1] || '');
+
+        if (req.method === 'GET') {
+          const post = postScheduler.getPostById(id);
+          if (!post) {
+            return Response.json({ success: false, error: 'پست زمان‌بندی‌شده یافت نشد.' }, { status: 404 });
+          }
+          return Response.json({ success: true, post: sanitizeScheduledPost(post) });
+        }
+
+        if (req.method === 'PATCH' || req.method === 'PUT') {
+          try {
+            const existing = postScheduler.getPostById(id);
+            if (!existing) {
+              return Response.json({ success: false, error: 'پست زمان‌بندی‌شده یافت نشد.' }, { status: 404 });
+            }
+            if (existing.status !== 'pending') {
+              return Response.json({ success: false, error: 'فقط پست‌های در انتظار (pending) قابل ویرایش هستند.' }, { status: 400 });
+            }
+
+            const body = (await req.json()) as any;
+            const updates: {
+              targetChannelId?: string;
+              scheduledTime?: number;
+              caption?: string;
+              rawText?: string;
+            } = {};
+
+            if (body?.target_channel_id !== undefined || body?.channel_id !== undefined) {
+              const chId = String(body.target_channel_id ?? body.channel_id).trim();
+              if (chId !== 'all' && !config.settings.channels.some(c => c.id === chId)) {
+                return Response.json({ success: false, error: 'کانال مقصد نامعتبر است.' }, { status: 400 });
+              }
+              updates.targetChannelId = chId;
+            }
+
+            if (body?.scheduled_time !== undefined || body?.delay_minutes !== undefined) {
+              const newTime = parseScheduledTime(body?.scheduled_time, body?.delay_minutes);
+              if (!newTime || newTime <= Date.now()) {
+                return Response.json({ success: false, error: 'زمان زمان‌بندی باید معتبر و در آینده باشد.' }, { status: 400 });
+              }
+              updates.scheduledTime = newTime;
+            }
+
+            if (body?.raw_text !== undefined || body?.text !== undefined) {
+              const val = String(body.raw_text ?? body.text);
+              if (existing.mediaType === 'text') updates.rawText = val;
+              else updates.caption = val;
+            }
+            if (body?.caption !== undefined) {
+              updates.caption = String(body.caption);
+            }
+
+            const updated = postScheduler.updateScheduledPost(id, updates);
+            return Response.json({ success: true, post: updated ? sanitizeScheduledPost(updated) : null });
+          } catch (err: any) {
+            return Response.json({ success: false, error: err.message }, { status: 400 });
+          }
+        }
+
+        if (req.method === 'DELETE') {
+          const deleted = postScheduler.deleteScheduledPost(id);
+          if (!deleted) {
+            return Response.json({ success: false, error: 'پست زمان‌بندی‌شده یافت نشد.' }, { status: 404 });
+          }
+          return Response.json({ success: true, message: 'پست زمان‌بندی‌شده حذف شد.' });
+        }
+      }
+
       return new Response('Not Found', { status: 404 });
+}
+
+export function startWebServer(): void {
+  const host = process.env.WEB_HOST || (process.env.NODE_ENV === 'production' ? '0.0.0.0' : (config.settings.web_host || '0.0.0.0'));
+  const port = Number(process.env.PORT) || config.settings.web_port || 5000;
+
+  Bun.serve({
+    port,
+    hostname: host,
+    idleTimeout: 60,
+    fetch(req) {
+      return handleWebRequest(req, port);
     }
   });
 

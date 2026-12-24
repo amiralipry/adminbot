@@ -57,7 +57,8 @@ export class TelegramBotManager {
   private pendingSubBrands: Map<string, SubBrandPending> = new Map();
   private adminEditSessions: Map<number, { approvalId: string; platform: 'all' | 'bale' | 'rubika' | 'eitaa' }> = new Map();
   private pendingChannelWizard: Map<number, {
-    step: 'title' | 'telegram_id' | 'bale_id' | 'rubika_id';
+    step: 'title' | 'telegram_id' | 'bale_id' | 'rubika_id' | 'edit_eitaa_token' | 'edit_eitaa_id';
+    channelId?: string;
     data: Partial<ChannelProfile>;
     timestamp: number;
   }> = new Map();
@@ -302,6 +303,8 @@ export class TelegramBotManager {
     return new InlineKeyboard()
       .text(statusText, `cb:toggle_ch:${ch.id}`)
       .text('🚀 ارسال پست تست', `cb:test_post:${ch.id}`)
+      .row()
+      .text('🟠 تنظیم ایتا (توکن / آیدی)', `cb:set_eitaa:${ch.id}`)
       .row()
       .text('🗑️ حذف این کانال', `cb:del_ch_ask:${ch.id}`)
       .text('🔙 بازگشت به منوی اصلی', 'cb:main_menu');
@@ -1696,6 +1699,83 @@ export class TelegramBotManager {
             );
             return;
           }
+
+          // Edit Eitaa Token for an existing channel
+          if (wizard.step === 'edit_eitaa_token' && wizard.channelId) {
+            const ch = config.settings.channels.find(c => c.id === wizard.channelId);
+            if (!ch) {
+              this.pendingChannelWizard.delete(ctx.from.id);
+              await ctx.reply('❌ کانال مورد نظر یافت نشد.');
+              return;
+            }
+
+            const inputVal = text.trim();
+            if (inputVal !== 'بعدی' && inputVal.toLowerCase() !== 'skip') {
+              if (inputVal === '-' || inputVal.toLowerCase() === 'none' || inputVal === 'حذف') {
+                delete ch.eitaa_token;
+              } else {
+                ch.eitaa_token = inputVal;
+              }
+              config.save();
+            }
+
+            // Ask for eitaa_id next if it is empty or user wants to set it
+            if (!ch.eitaa_id) {
+              wizard.step = 'edit_eitaa_id';
+              wizard.timestamp = Date.now();
+              const cancelKb = new InlineKeyboard().text('❌ انصراف', 'cb:cancel_wizard');
+              await ctx.reply(
+                `✅ توکن ایتا برای <b>${ch.title}</b> ذخیره شد.\n\n` +
+                `🟠 آیدی کانال مقصد در ایتا هنوز برای <b>${ch.title}</b> تنظیم نشده است.\n` +
+                `لطفاً آیدی کانال مقصد در ایتا را بفرستید (مثال: <code>@sikaapfood</code>):\n` +
+                `<i>(اگر فعلاً نمی‌خواهید تنظیم کنید، <code>-</code> را بفرستید)</i>`,
+                { parse_mode: 'HTML', reply_markup: cancelKb }
+              );
+              return;
+            }
+
+            this.pendingChannelWizard.delete(ctx.from.id);
+            const doneKb = new InlineKeyboard()
+              .text('🚀 ارسال پست تست', `cb:test_post:${ch.id}`)
+              .text('📋 بازگشت به کانال', `cb:ch:${ch.id}`);
+            await ctx.reply(
+              `✅ تنظیمات ایتای کانال <b>${ch.title}</b> با موفقیت به‌روزرسانی شد.\n` +
+              `🟠 <b>مقصد ایتا:</b> <code>${ch.eitaa_id || '(ندارد)'}</code>\n` +
+              `🔑 <b>توکن اختصاصی:</b> ${ch.eitaa_token ? `<code>${ch.eitaa_token.slice(0, 12)}...</code>` : '(پیش‌فرض سراسری)'}`,
+              { parse_mode: 'HTML', reply_markup: doneKb }
+            );
+            return;
+          }
+
+          // Edit Eitaa Channel ID for an existing channel
+          if (wizard.step === 'edit_eitaa_id' && wizard.channelId) {
+            const ch = config.settings.channels.find(c => c.id === wizard.channelId);
+            if (!ch) {
+              this.pendingChannelWizard.delete(ctx.from.id);
+              await ctx.reply('❌ کانال مورد نظر یافت نشد.');
+              return;
+            }
+
+            const inputVal = text.trim();
+            if (inputVal === '-' || inputVal.toLowerCase() === 'none' || inputVal === 'ندارد') {
+              ch.eitaa_id = '';
+            } else {
+              ch.eitaa_id = inputVal.startsWith('@') || inputVal.startsWith('-') ? inputVal : `@${inputVal}`;
+            }
+            config.save();
+            this.pendingChannelWizard.delete(ctx.from.id);
+
+            const doneKb = new InlineKeyboard()
+              .text('🚀 ارسال پست تست', `cb:test_post:${ch.id}`)
+              .text('📋 بازگشت به کانال', `cb:ch:${ch.id}`);
+            await ctx.reply(
+              `✅ تنظیمات ایتای کانال <b>${ch.title}</b> با موفقیت ذخیره شد.\n` +
+              `🟠 <b>مقصد ایتا:</b> <code>${ch.eitaa_id || '(ندارد)'}</code>\n` +
+              `🔑 <b>توکن اختصاصی:</b> ${ch.eitaa_token ? `<code>${ch.eitaa_token.slice(0, 12)}...</code>` : '(پیش‌فرض سراسری)'}`,
+              { parse_mode: 'HTML', reply_markup: doneKb }
+            );
+            return;
+          }
         }
       }
 
@@ -2204,7 +2284,7 @@ export class TelegramBotManager {
 
           const bRes = ch.bale_id ? (results.bale?.success ? '✅ بله' : `❌ بله (${results.bale?.error || 'خطا'})`) : '';
           const rRes = ch.rubika_id ? (results.rubika?.success ? '✅ روبیکا' : `❌ روبیکا (${results.rubika?.error || 'خطا'})`) : '';
-          const eRes = ch.eitaa_id && config.settings.enable_eitaa && config.settings.eitaa_token
+          const eRes = ch.eitaa_id && config.settings.enable_eitaa && (ch.eitaa_token || config.settings.eitaa_token)
             ? (results.eitaa?.success ? '✅ ایتا' : `❌ ایتا`)
             : '';
 
@@ -3206,6 +3286,7 @@ export class TelegramBotManager {
       if (matched.bale_id) platDetails.push(`🍃 <b>مقصد بله:</b> <code>${matched.bale_id}</code>`);
       if (matched.rubika_id) platDetails.push(`🟣 <b>مقصد روبیکا:</b> <code>${matched.rubika_id}</code>`);
       if (matched.eitaa_id) platDetails.push(`🟠 <b>مقصد ایتا:</b> <code>${matched.eitaa_id}</code>`);
+      platDetails.push(`🔑 <b>توکن ایتا:</b> ${matched.eitaa_token ? `<code>${matched.eitaa_token.slice(0, 12)}...</code> (اختصاصی)` : 'پیش‌فرض سراسری'}`);
 
       const msg = (
         `📋 <b>اطلاعات و تنظیمات کانال: ${matched.title}</b>\n\n` +
@@ -3221,6 +3302,36 @@ export class TelegramBotManager {
         });
       } catch {}
       await ctx.answerCallbackQuery();
+    });
+
+    this.bot.callbackQuery(/^cb:set_eitaa:(.+)$/, async (ctx) => {
+      if (!this.isAuthorizedAdmin(ctx.from)) {
+        return ctx.answerCallbackQuery({ text: 'دسترسی غیرمجاز' });
+      }
+      const chId = String(ctx.match[1]);
+      const matched = config.settings.channels.find(c => c.id === chId);
+      if (!matched) return ctx.answerCallbackQuery({ text: 'کانال یافت نشد' });
+
+      if (ctx.from) {
+        this.pendingChannelWizard.set(ctx.from.id, {
+          step: 'edit_eitaa_token',
+          channelId: chId,
+          data: {},
+          timestamp: Date.now()
+        });
+      }
+
+      await ctx.answerCallbackQuery();
+      const cancelKb = new InlineKeyboard().text('❌ انصراف', 'cb:cancel_wizard');
+      await ctx.reply(
+        `🔑 <b>تنظیم توکن و آیدی ایتا برای «${matched.title}»</b>\n\n` +
+        `🟠 <b>آیدی فعلی ایتا:</b> <code>${matched.eitaa_id || '(تنظیم نشده)'}</code>\n` +
+        `🔑 <b>توکن فعلی:</b> ${matched.eitaa_token ? `<code>${matched.eitaa_token.slice(0, 12)}...</code>` : 'پیش‌فرض سراسری'}\n\n` +
+        `لطفاً <b>توکن اختصاصی ربات ایتا</b> را ارسال کنید:\n` +
+        `• برای حذف توکن اختصاصی (استفاده از سراسری): <code>-</code>\n` +
+        `• برای رد شدن و رفتن به تنظیم آیدی: <code>بعدی</code>`,
+        { parse_mode: 'HTML', reply_markup: cancelKb }
+      );
     });
 
     this.bot.callbackQuery(/^cb:toggle_ch:(.+)$/, async (ctx) => {
@@ -3240,6 +3351,7 @@ export class TelegramBotManager {
         if (matched.bale_id) platDetails.push(`🍃 <b>مقصد بله:</b> <code>${matched.bale_id}</code>`);
         if (matched.rubika_id) platDetails.push(`🟣 <b>مقصد روبیکا:</b> <code>${matched.rubika_id}</code>`);
         if (matched.eitaa_id) platDetails.push(`🟠 <b>مقصد ایتا:</b> <code>${matched.eitaa_id}</code>`);
+      platDetails.push(`🔑 <b>توکن ایتا:</b> ${matched.eitaa_token ? `<code>${matched.eitaa_token.slice(0, 12)}...</code> (اختصاصی)` : 'پیش‌فرض سراسری'}`);
 
         const msg = (
           `📋 <b>اطلاعات و تنظیمات کانال: ${matched.title}</b>\n\n` +

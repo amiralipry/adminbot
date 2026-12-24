@@ -6,6 +6,7 @@ export interface ChannelProfile {
   bale_id: string;
   rubika_id: string;
   eitaa_id?: string;
+  eitaa_token?: string;
   is_active: boolean;
   bale_footer?: string;
   rubika_footer?: string;
@@ -58,6 +59,8 @@ export interface AppSettings {
   restricted_admin_username?: string;
   dashboard_auth_enabled?: boolean;
   dashboard_password?: string;
+  dedup_enabled?: boolean;
+  dedup_window_hours?: number;
 }
 
 export interface PlatformResult {
@@ -67,6 +70,7 @@ export interface PlatformResult {
   message_id?: string | number;
   error?: string;
   skipped?: boolean;
+  duplicate?: boolean;
   attempts?: number;
 }
 
@@ -140,10 +144,12 @@ export interface ScheduledPost {
   source: string;
   scheduledTime: number; // Unix timestamp in ms
   scheduledTimeStr: string; // Persian or ISO date string
-  status: 'pending' | 'completed' | 'failed' | 'cancelled';
+  status: 'pending' | 'completed' | 'partial' | 'failed' | 'cancelled';
   createdAt: number;
+  executedAt?: number;
   creatorUsername?: string;
   error?: string;
+  results?: Record<string, Record<string, PlatformResult>>;
 }
 
 export interface PostHistoryItem {

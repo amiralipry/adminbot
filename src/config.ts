@@ -105,7 +105,9 @@ export const DEFAULT_SETTINGS: AppSettings = {
   ],
   admin_chat_ids: [],
   auto_retry_enabled: true,
-  max_retry_attempts: 3
+  max_retry_attempts: 3,
+  dedup_enabled: true,
+  dedup_window_hours: 24
 };
 
 export class ConfigManager {

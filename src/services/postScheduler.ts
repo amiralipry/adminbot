@@ -1,6 +1,6 @@
 import { join } from 'path';
 import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'fs';
-import type { ScheduledPost } from '../types';
+import type { ScheduledPost, PlatformResult } from '../types';
 import { dispatcher } from './dispatcher';
 import { statsService } from './stats';
 import { config } from '../config';
@@ -125,6 +125,55 @@ export class PostScheduleManager {
     return [...this.posts];
   }
 
+  public getPostById(id: string): ScheduledPost | undefined {
+    return this.posts.find(p => p.id === id);
+  }
+
+  public updateScheduledPost(
+    id: string,
+    updates: {
+      targetChannelId?: string;
+      scheduledTime?: number;
+      caption?: string;
+      rawText?: string;
+    }
+  ): ScheduledPost | null {
+    const found = this.posts.find(p => p.id === id);
+    if (!found || found.status !== 'pending') {
+      return null;
+    }
+
+    if (updates.targetChannelId !== undefined) {
+      found.targetChannelId = updates.targetChannelId;
+    }
+    if (updates.scheduledTime !== undefined) {
+      found.scheduledTime = updates.scheduledTime;
+      const { jalaliDate, timeStr } = statsService.getTehranInfo(new Date(updates.scheduledTime));
+      found.scheduledTimeStr = `${jalaliDate} ساعت ${timeStr}`;
+    }
+    if (updates.caption !== undefined) {
+      found.caption = updates.caption;
+    }
+    if (updates.rawText !== undefined) {
+      found.rawText = updates.rawText;
+    }
+
+    this.save();
+    return found;
+  }
+
+  public deleteScheduledPost(id: string): boolean {
+    const idx = this.posts.findIndex(p => p.id === id);
+    if (idx === -1) return false;
+    this.posts.splice(idx, 1);
+    try {
+      botDb.deleteScheduledPost(id);
+    } catch (err) {
+      console.error('[PostScheduler] Error deleting scheduled post from SQLite:', err);
+    }
+    return true;
+  }
+
   public cancelScheduledPost(id: string): boolean {
     const found = this.posts.find(p => p.id === id);
     if (found && found.status === 'pending') {
@@ -136,6 +185,115 @@ export class PostScheduleManager {
     return false;
   }
 
+  public async executeScheduledPost(item: ScheduledPost): Promise<ScheduledPost> {
+    console.log(`[PostScheduler] 🚀 Executing scheduled post ${item.id} for channel ${item.targetChannelId}...`);
+
+    const targetChannels = item.targetChannelId === 'all'
+      ? config.settings.channels.filter(c => c.is_active)
+      : config.settings.channels.filter(c => c.id === item.targetChannelId);
+
+    if (targetChannels.length === 0) {
+      item.status = 'failed';
+      item.error = 'کانال مقصد یافت نشد یا غیرفعال است';
+      item.executedAt = Date.now();
+      this.save();
+      return item;
+    }
+
+    try {
+      let filePath: string | undefined;
+      let fileDataBuffer: ArrayBuffer | undefined;
+      let fileName = item.fileName || 'file';
+
+      if (item.fileData) {
+        const buf = Buffer.from(item.fileData, 'base64');
+        fileDataBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
+      } else if (item.fileId) {
+        const { telegramBot } = await import('../bot/telegram');
+        const dl = await (telegramBot as any).downloadTelegramFileStream(item.fileId);
+        filePath = dl.filePath;
+        fileName = dl.fileName || fileName;
+      }
+
+      let totalSuccessCount = 0;
+      let totalFailedCount = 0;
+      const failedDetails: string[] = [];
+      const skippedDetails: string[] = [];
+      const channelResults: Record<string, Record<string, PlatformResult>> = {};
+
+      for (let i = 0; i < targetChannels.length; i++) {
+        const ch = targetChannels[i];
+        if (!ch) continue;
+
+        const res = await dispatcher.broadcastForChannel({
+          channel: ch,
+          mediaType: item.mediaType,
+          fileData: fileDataBuffer,
+          filePath,
+          fileName,
+          caption: item.caption,
+          rawText: item.rawText,
+          source: item.source || `@${item.creatorUsername || 'Scheduler'}`,
+          postId: `sch_${item.id}`,
+          keepTempFile: i < targetChannels.length - 1
+        });
+
+        channelResults[ch.id] = res;
+
+        let channelHadSuccess = false;
+        for (const [plat, platRes] of Object.entries(res)) {
+          if (platRes.success) {
+            totalSuccessCount++;
+            channelHadSuccess = true;
+          } else if (!platRes.skipped) {
+            totalFailedCount++;
+            failedDetails.push(`${ch.title} (${plat}): ${platRes.error || 'خطای نامشخص'}`);
+          } else {
+            skippedDetails.push(`${ch.title} (${plat}): ${platRes.error || 'رد شد'}`);
+          }
+        }
+
+        // Record channel post stats ONLY after confirming at least one platform actually succeeded
+        if (channelHadSuccess) {
+          statsService.recordChannelPost({
+            channel: ch,
+            mediaType: item.mediaType,
+            postId: `sch_${item.id}`
+          });
+        }
+      }
+
+      item.results = channelResults;
+      item.executedAt = Date.now();
+
+      if (totalSuccessCount === 0) {
+        item.status = 'failed';
+        item.error = failedDetails.length > 0
+          ? failedDetails.join(' | ')
+          : (skippedDetails.join(' | ') || 'هیچ پلتفرمی با موفقیت ارسال نشد');
+        console.warn(`[PostScheduler] ❌ Scheduled post ${item.id} failed: ${item.error}`);
+      } else if (totalFailedCount > 0) {
+        item.status = 'partial';
+        item.error = failedDetails.join(' | ');
+        console.warn(`[PostScheduler] ⚠️ Scheduled post ${item.id} partially succeeded (${totalSuccessCount} ok, ${totalFailedCount} failed).`);
+      } else {
+        item.status = 'completed';
+        item.error = undefined;
+        console.log(`[PostScheduler] ✅ Scheduled post ${item.id} successfully broadcasted!`);
+      }
+
+      this.save();
+    } catch (execErr: any) {
+      console.error(`[PostScheduler] ❌ Failed to broadcast scheduled post ${item.id}:`, execErr);
+      item.status = 'failed';
+      item.error = execErr?.message || String(execErr);
+      item.executedAt = Date.now();
+      this.save();
+    }
+
+    return item;
+  }
+
   public async checkAndExecuteDuePosts(): Promise<void> {
     if (this.isProcessing) return;
     this.isProcessing = true;
@@ -145,62 +303,7 @@ export class PostScheduleManager {
       const duePosts = this.posts.filter(p => p.status === 'pending' && p.scheduledTime <= now);
 
       for (const item of duePosts) {
-        console.log(`[PostScheduler] 🚀 Executing scheduled post ${item.id} for channel ${item.targetChannelId}...`);
-        
-        const targetChannels = item.targetChannelId === 'all'
-          ? config.settings.channels.filter(c => c.is_active)
-          : config.settings.channels.filter(c => c.id === item.targetChannelId);
-
-        if (targetChannels.length === 0) {
-          item.status = 'failed';
-          item.error = 'کانال مقصد یافت نشد یا غیرفعال است';
-          this.save();
-          continue;
-        }
-
-        try {
-          let filePath: string | undefined;
-          let fileDataBuffer: ArrayBuffer | undefined;
-          let fileName = item.fileName || 'file';
-
-          if (item.fileData) {
-            const buf = Buffer.from(item.fileData, 'base64');
-            fileDataBuffer = buf.buffer.slice(buf.byteOffset, buf.byteOffset + buf.byteLength) as ArrayBuffer;
-          } else if (item.fileId) {
-            const { telegramBot } = await import('../bot/telegram');
-            const dl = await (telegramBot as any).downloadTelegramFileStream(item.fileId);
-            filePath = dl.filePath;
-            fileName = dl.fileName || fileName;
-          }
-
-          for (const ch of targetChannels) {
-            statsService.recordChannelPost({
-              channel: ch,
-              mediaType: item.mediaType,
-              postId: `sch_${item.id}`
-            });
-
-            await dispatcher.broadcastForChannel({
-              channel: ch,
-              mediaType: item.mediaType,
-              fileData: fileDataBuffer,
-              filePath,
-              fileName,
-              caption: item.caption,
-              rawText: item.rawText,
-              source: item.source || `@${item.creatorUsername || 'Scheduler'}`
-            });
-          }
-
-          item.status = 'completed';
-          this.save();
-          console.log(`[PostScheduler] ✅ Scheduled post ${item.id} successfully broadcasted!`);
-        } catch (execErr: any) {
-          console.error(`[PostScheduler] ❌ Failed to broadcast scheduled post ${item.id}:`, execErr);
-          item.status = 'failed';
-          item.error = execErr?.message || String(execErr);
-          this.save();
-        }
+        await this.executeScheduledPost(item);
       }
     } finally {
       this.isProcessing = false;

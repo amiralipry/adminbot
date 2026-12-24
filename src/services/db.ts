@@ -126,6 +126,19 @@ export class BotDatabase {
         created_at TEXT NOT NULL
       );
     `);
+
+    // 7. Published Content Deduplication Hashes
+    this.db.exec(`
+      CREATE TABLE IF NOT EXISTS published_content_hashes (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        channel_id TEXT NOT NULL,
+        content_hash TEXT NOT NULL,
+        post_id TEXT,
+        created_at INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_published_hashes_lookup
+        ON published_content_hashes (channel_id, content_hash, created_at);
+    `);
   }
 
   private autoMigrateLegacyData(): void {
@@ -301,6 +314,33 @@ export class BotDatabase {
 
   public deleteScheduledPost(id: string): void {
     this.db.prepare('DELETE FROM scheduled_posts WHERE id = ?').run(id);
+  }
+
+  // ================= Content Deduplication =================
+  public isDuplicateContent(channelId: string, contentHash: string, windowMs: number): boolean {
+    const cutoff = Date.now() - Math.max(0, windowMs);
+    const row = this.db
+      .query(
+        'SELECT 1 FROM published_content_hashes WHERE channel_id = ? AND content_hash = ? AND created_at >= ? LIMIT 1'
+      )
+      .get(channelId, contentHash, cutoff);
+    return Boolean(row);
+  }
+
+  public recordPublishedContent(channelId: string, contentHash: string, postId?: string): void {
+    this.db
+      .prepare(
+        'INSERT INTO published_content_hashes (channel_id, content_hash, post_id, created_at) VALUES (?, ?, ?, ?)'
+      )
+      .run(channelId, contentHash, postId || null, Date.now());
+  }
+
+  public clearPublishedContentHashes(channelId?: string): void {
+    if (channelId) {
+      this.db.prepare('DELETE FROM published_content_hashes WHERE channel_id = ?').run(channelId);
+    } else {
+      this.db.prepare('DELETE FROM published_content_hashes').run();
+    }
   }
 
   // ================= Pending Approvals =================
@@ -513,6 +553,8 @@ export class BotDatabase {
       this.db.prepare('DELETE FROM pending_subbrands WHERE created_at < ?').run(approvalCutoff);
       this.db.prepare("DELETE FROM retry_queue WHERE status != 'pending' AND created_at < ?").run(retryCutoff);
       this.db.prepare('DELETE FROM posts_history WHERE timestamp < ?').run(historyCutoff);
+      const dedupCutoff = Date.now() - 7 * 24 * 3600_000;
+      this.db.prepare('DELETE FROM published_content_hashes WHERE created_at < ?').run(dedupCutoff);
       this.db.exec('PRAGMA wal_checkpoint(TRUNCATE);');
     } catch (err) {
       console.warn('[DB] Maintenance error:', err);

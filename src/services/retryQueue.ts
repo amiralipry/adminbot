@@ -90,9 +90,9 @@ export class RetryQueueService {
         }
       } else if (job.platform === 'eitaa' && channel.eitaa_id) {
         if (job.media_type === 'text') {
-          result = await eitaaService.sendText(job.raw_text || '', channel.eitaa_id);
+          result = await eitaaService.sendText(job.raw_text || '', channel.eitaa_id, channel.eitaa_token);
         } else if (job.file_path && existsSync(job.file_path)) {
-          result = await eitaaService.sendMedia(job.media_type, Bun.file(job.file_path), job.file_name || 'file', job.caption, channel.eitaa_id);
+          result = await eitaaService.sendMedia(job.media_type, Bun.file(job.file_path), job.file_name || 'file', job.caption, channel.eitaa_id, channel.eitaa_token);
         } else {
           result = { success: false, platform: 'eitaa', error: 'فایل مدیا برای ارسال مجدد در دیسک یافت نشد.' };
         }
