@@ -157,16 +157,59 @@ export class RubikaService {
       const uploadUrl = reqData.data.upload_url;
 
       // 2. Upload file to uploadUrl
+      // Materialize Blob/BunFile to Uint8Array so fetch sends exact Content-Length instead of chunked encoding
+      let rawBytes: Uint8Array;
+      if (fileData instanceof Blob) {
+        rawBytes = new Uint8Array(await fileData.arrayBuffer());
+      } else if (fileData instanceof ArrayBuffer) {
+        rawBytes = new Uint8Array(fileData);
+      } else {
+        rawBytes = fileData;
+      }
+
+      const ext = (fileName.split('.').pop() || '').toLowerCase();
+      const mimeMap: Record<string, string> = {
+        jpg: 'image/jpeg',
+        jpeg: 'image/jpeg',
+        png: 'image/png',
+        webp: 'image/webp',
+        gif: 'image/gif',
+        mp4: 'video/mp4',
+        mov: 'video/quicktime',
+        mkv: 'video/x-matroska',
+        mp3: 'audio/mpeg',
+        ogg: 'audio/ogg',
+        oga: 'audio/ogg',
+        wav: 'audio/wav',
+        m4a: 'audio/mp4',
+        pdf: 'application/pdf'
+      };
+      const defaultMimeByType: Record<string, string> = {
+        photo: 'image/jpeg',
+        video: 'video/mp4',
+        voice: 'audio/ogg',
+        audio: 'audio/mpeg',
+        animation: 'video/mp4'
+      };
+      const mimeType = mimeMap[ext] || defaultMimeByType[mediaType] || 'application/octet-stream';
+      const safeFileName = fileName && fileName.trim() ? fileName.trim() : `file.${ext || 'bin'}`;
+
       const form = new FormData();
-      const blob = fileData instanceof Blob ? fileData : new Blob([fileData]);
-      form.append('file', blob, fileName);
+      const blob = new Blob([rawBytes], { type: mimeType });
+      form.append('file', blob, safeFileName);
 
       const upRes = await fetch(uploadUrl, {
         method: 'POST',
         body: form,
-        signal: AbortSignal.timeout(25000)
+        signal: AbortSignal.timeout(60000)
       });
-      const upData = await upRes.json() as any;
+      const upText = await upRes.text();
+      let upData: any = {};
+      try {
+        upData = JSON.parse(upText);
+      } catch {
+        upData = { dev_message: upText.slice(0, 200) };
+      }
 
       if (!upRes.ok || upData?.status !== 'OK' || !upData.data?.file_id) {
         return {
