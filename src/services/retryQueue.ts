@@ -141,6 +141,7 @@ export class RetryQueueService {
   public async retryManually(jobId: number): Promise<boolean> {
     const job = botDb.getRetryJobById(jobId);
     if (!job) return false;
+    if (job.status === 'completed') return true;
     return await this.executeJob(job);
   }
 }
