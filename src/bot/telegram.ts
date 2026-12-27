@@ -3185,9 +3185,15 @@ export class TelegramBotManager {
       } else {
         const updated = botDb.getRetryJobById(jobId);
         const errText = updated?.last_error || 'ارسال ناموفق بود';
+        const timeNow = new Intl.DateTimeFormat('fa-IR', {
+          timeZone: 'Asia/Tehran',
+          hour: '2-digit',
+          minute: '2-digit',
+          second: '2-digit'
+        }).format(new Date());
         try {
           await ctx.editMessageText(
-            `⚠️ <b>تلاش مجدد به ${platFa} ناموفق بود</b>\n💬 <code>${escapeHtml(errText.slice(0, 180))}</code>`,
+            `⚠️ <b>تلاش مجدد به ${platFa} ناموفق بود</b>\n💬 <code>${escapeHtml(errText.slice(0, 180))}</code>\n🕒 آخرین تلاش: ${timeNow}`,
             {
               parse_mode: 'HTML',
               reply_markup: new InlineKeyboard().text('🔄 تلاش مجدد', `cb:retry_job:${jobId}`)

@@ -22,6 +22,7 @@ describe('RubikaService sendMedia upload', () => {
 
   it('materializes Blob/bytes with explicit MIME type and completes 3-step upload', async () => {
     let uploadedFormFile: File | null = null;
+    let sendFileCount = 0;
 
     fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (input: any, init?: RequestInit) => {
       const url = String(input);
@@ -40,6 +41,7 @@ describe('RubikaService sendMedia upload', () => {
         }), { status: 200 });
       }
       if (url.endsWith('/sendFile')) {
+        sendFileCount++;
         return new Response(JSON.stringify({
           status: 'OK',
           data: { message_id: 'rub_msg_456' }
@@ -53,8 +55,49 @@ describe('RubikaService sendMedia upload', () => {
 
     expect(res.success).toBe(true);
     expect(res.message_id).toBe('rub_msg_456');
+    expect(sendFileCount).toBe(1);
     expect(uploadedFormFile).not.toBeNull();
     expect(uploadedFormFile!.type).toBe('image/jpeg');
     expect(uploadedFormFile!.size).toBe(4);
+  });
+
+  it('bypasses degraded Rubika upload slots returning SERVER_ERROR via hedged slots and calls sendFile only once', async () => {
+    let slotCounter = 0;
+    let sendFileCount = 0;
+
+    fetchSpy = spyOn(globalThis, 'fetch').mockImplementation((async (input: any) => {
+      const url = String(input);
+      if (url.endsWith('/requestSendFile')) {
+        slotCounter++;
+        return new Response(JSON.stringify({
+          status: 'OK',
+          data: { upload_url: `https://upload.rubika.ir/slot_${slotCounter}` }
+        }), { status: 200 });
+      }
+      if (url.startsWith('https://upload.rubika.ir/slot_')) {
+        // First 3 slots simulate degraded Rubika storage DCs returning SERVER_ERROR; 4th slot succeeds
+        if (!url.endsWith('slot_4')) {
+          return new Response(JSON.stringify({ status: 'SERVER_ERROR' }), { status: 200 });
+        }
+        return new Response(JSON.stringify({
+          status: 'OK',
+          data: { file_id: 'healthy_dc_file_999' }
+        }), { status: 200 });
+      }
+      if (url.endsWith('/sendFile')) {
+        sendFileCount++;
+        return new Response(JSON.stringify({
+          status: 'OK',
+          data: { message_id: 'rub_msg_recovered' }
+        }), { status: 200 });
+      }
+      return new Response('Not Found', { status: 404 });
+    }) as typeof fetch);
+
+    const res = await rubikaService.sendMedia('photo', new Uint8Array([9, 8, 7]), 'test.jpg', 'کپشن', '@sikaaphealth');
+    expect(res.success).toBe(true);
+    expect(res.message_id).toBe('rub_msg_recovered');
+    expect(slotCounter).toBeGreaterThanOrEqual(4);
+    expect(sendFileCount).toBe(1);
   });
 });
